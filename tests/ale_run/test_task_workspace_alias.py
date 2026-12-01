@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import shutil
@@ -53,7 +54,10 @@ class FilesystemSandbox:
             self.transfers.append((source, destination))
             shutil.copyfile(self.archive_source[1], destination)
             return subprocess.CompletedProcess(command, 0, "", "")
-        return subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout)
+        return await asyncio.to_thread(
+            subprocess.run, command, shell=True, capture_output=True,
+            text=True, timeout=timeout, check=False,
+        )
 
     async def exists(self, path):
         return Path(path).exists()
@@ -135,7 +139,8 @@ async def test_aliased_staging_driver_evaluation_and_collection(
         original_inode = (canonical / "input/input.txt").stat().st_ino
     if source_kind in {"baked", "gs_encrypted"}:
         archive = source_base / "reference.7z"
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ["7z", "a", "-ptest-only-password", "-mhe=on", str(archive), "."],
             cwd=source_base / "reference", check=True, capture_output=True,
         )
@@ -153,6 +158,13 @@ async def test_aliased_staging_driver_evaluation_and_collection(
             shutil.copytree(source_path, destination, dirs_exist_ok=True)
 
         monkeypatch.setattr(local_host, "_docker_cp", copy_from_host)
+        # This fixture simulates Docker on the filesystem; do not issue a
+        # real docker exec against its synthetic container id for mkdir.
+        async def mkdir_on_host(target_sandbox, destination):
+            assert target_sandbox is sandbox
+            await sandbox.mkdir(destination)
+
+        monkeypatch.setattr(local_host, "_docker_mkdir", mkdir_on_host)
     elif source_kind == "baked":
         source = "baked_in_sandbox"
     else:

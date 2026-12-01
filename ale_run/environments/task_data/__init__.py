@@ -8,8 +8,8 @@ Sources dispatched on yaml ``task_data_source``:
   ``"s3://<bucket>"``        sync from an S3 bucket
   ``"oss://<bucket>"``       sync from an Alibaba Cloud OSS bucket
   ``"hf://<dataset>"``       HuggingFace Hub (STUB)
-  ``"local:<host_dir>"``     docker cp from a HOST dir — for a data-less Docker
-                             image: input before the agent, reference before eval
+  ``"local:<host_dir>"``     host copy via Docker or CUA (QEMU/Proxmox/static):
+                             input before the agent, reference before eval
 
 Each backend module exposes two coroutines:
 
@@ -38,7 +38,7 @@ class _Backend(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def select(task_data_source: str):
+def select(task_data_source: str) -> _Backend:
     """Pick a backend by scheme of ``task_data_source``."""
     if task_data_source == "baked_in_sandbox":
         from . import baked_in_sandbox
@@ -133,4 +133,4 @@ def shell_q(sandbox: SandboxHandle, path: str) -> str:
     return shlex.quote(path) if sandbox.is_linux else f"'{path}'"
 
 
-__all__ = ["select", "task_subdir", "prepare_task_subdir", "join", "shell_q"]
+__all__ = ["join", "prepare_task_subdir", "select", "shell_q", "task_subdir"]

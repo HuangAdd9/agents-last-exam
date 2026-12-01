@@ -10,10 +10,11 @@ agent runs. ``stage_reference`` copies ``reference/`` in AFTER the agent, just
 before ``evaluate`` — so the reference (the answers) is never inside the sandbox
 while the agent runs, exactly like the gs:// path. No encryption: the
 answer is hidden by *timing*, not a password, so the host data can be plain
-(no reference.7z). If the host has no reference directory, evaluation falls
-back to a password-encrypted ``reference.7z`` already baked into the sandbox.
+(no reference.7z). An encrypted host ``reference.7z`` is uploaded only for
+evaluation. If neither host reference exists, evaluation falls back to a
+password-encrypted ``reference.7z`` already baked into the sandbox.
 
-Docker shells out to ``docker cp``. Proxmox and static CUA environments pack
+Docker shells out to ``docker cp``. QEMU, Proxmox and static CUA environments pack
 the selected directories into one archive, upload it to the guest in bounded
 chunks through CUA, then reassemble and extract it in the guest.
 """
@@ -39,6 +40,7 @@ logger = logging.getLogger(__name__)
 _PREFIX = "local:"
 _PROXMOX_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 _STATIC_UPLOAD_CHUNK_BYTES = 512 * 1024
+_QEMU_UPLOAD_CHUNK_BYTES = 512 * 1024
 
 
 def _host_task_dir(source: str, task_data: TaskDataSpec) -> str:
@@ -83,14 +85,14 @@ async def _docker_cp(src: str, sandbox: SandboxHandle, dst: str) -> None:
         )
 
 
-async def _proxmox_copy_dirs(
+async def _cua_copy_paths(
     sandbox: SandboxHandle,
     *,
     host_task_dir: str,
     subdirs: list[str],
     remote_base: str,
 ) -> None:
-    """Archive selected task directories and extract them in a Proxmox guest."""
+    """Archive selected task files/directories and extract them through CUA."""
     stage_dir = join(
         sandbox,
         remote_base,
@@ -106,17 +108,19 @@ async def _proxmox_copy_dirs(
             with tarfile.open(archive, "w:gz") as payload:
                 for subdir in subdirs:
                     payload.add(
-                        os.path.join(host_task_dir, subdir),
+                        # Canonical host layouts may map a task package with
+                        # directory symlinks. Transfer the selected entry's
+                        # contents, not a link to a host-only absolute path.
+                        os.path.realpath(os.path.join(host_task_dir, subdir)),
                         arcname=subdir,
                     )
 
             part_count = 0
             with archive.open("rb") as stream:
-                chunk_size = (
-                    _STATIC_UPLOAD_CHUNK_BYTES
-                    if sandbox.metadata.get("provider") == "static"
-                    else _PROXMOX_UPLOAD_CHUNK_BYTES
-                )
+                chunk_size = {
+                    "static": _STATIC_UPLOAD_CHUNK_BYTES,
+                    "qemu": _QEMU_UPLOAD_CHUNK_BYTES,
+                }.get(sandbox.metadata.get("provider"), _PROXMOX_UPLOAD_CHUNK_BYTES)
                 while chunk := stream.read(chunk_size):
                     remote_part = join(
                         sandbox,
@@ -142,6 +146,7 @@ async def _proxmox_copy_dirs(
             base_ps = remote_base.replace("'", "''")
             script = "\n".join(
                 [
+                    "$ErrorActionPreference = 'Stop'",
                     f"$stage = '{stage_ps}'",
                     f"$archive = '{archive_ps}'",
                     "$out = [IO.File]::Create($archive)",
@@ -162,7 +167,7 @@ async def _proxmox_copy_dirs(
         result = await sandbox.run_command(command, timeout=900)
         if result.returncode != 0:
             raise RuntimeError(
-                "Proxmox local task extraction failed "
+                "CUA local task extraction failed "
                 f"(rc={result.returncode}): "
                 f"{(result.stderr or result.stdout or '')[:300]}"
             )
@@ -198,10 +203,10 @@ async def stage_input(
 ) -> dict[str, Any]:
     """Copy input/ (+ software/) from the host into the sandbox; make output/."""
     provider = sandbox.metadata.get("provider")
-    if provider not in {"docker", "proxmox", "static"}:
+    if provider not in {"docker", "proxmox", "static", "qemu"}:
         raise NotImplementedError(
             "task_data_source=local is currently supported by the direct "
-            "Docker, Proxmox, and static CUA providers"
+            "Docker, QEMU, Proxmox, and static CUA providers"
         )
     host = _host_task_dir(source, task_data)
     if not os.path.isdir(os.path.join(host, "input")):
@@ -224,7 +229,7 @@ async def stage_input(
         await sandbox.mkdir(in_dst)
         await _docker_cp(os.path.join(host, "input") + "/.", sandbox, in_dst)
     else:
-        # A Proxmox clone starts clean, but an attached static VM can contain
+        # QEMU overlays and Proxmox clones start clean, but a static VM can contain
         # output/reference left by an earlier rollout. Remove both before the
         # agent starts so a reused VM cannot see a previous answer or hidden
         # evaluator material. The host task package remains authoritative.
@@ -236,7 +241,7 @@ async def stage_input(
         ]
         await sandbox.rm(targets)
         await sandbox.mkdir(join(sandbox, base, "output"))
-        await _proxmox_copy_dirs(
+        await _cua_copy_paths(
             sandbox,
             host_task_dir=host,
             subdirs=staged,
@@ -269,21 +274,36 @@ async def stage_reference(
     """Copy reference/ from the host into the container — AFTER the agent, just
     before evaluate, so the agent never sees the answers during its run."""
     provider = sandbox.metadata.get("provider")
-    if provider not in {"docker", "proxmox", "static"}:
+    if provider not in {"docker", "proxmox", "static", "qemu"}:
         raise NotImplementedError(
             "task_data_source=local is currently supported by the direct "
-            "Docker, Proxmox, and static CUA providers"
+            "Docker, QEMU, Proxmox, and static CUA providers"
         )
     host = _host_task_dir(source, task_data)
     ref = os.path.join(host, "reference")
     if not os.path.isdir(ref):
         from . import baked_in_sandbox
 
+        # A delivered task can keep its references encrypted on the host too.
+        # Never copy this archive in stage_input: it belongs to evaluation.
+        host_archive = os.path.join(host, "reference.7z")
+        if os.path.isfile(host_archive):
+            base = task_subdir(sandbox, task_data)
+            if provider == "docker":
+                await _docker_mkdir(sandbox, base)
+                await _docker_cp(host_archive, sandbox, join(sandbox, base, "reference.7z"))
+            else:
+                await _cua_copy_paths(
+                    sandbox, host_task_dir=host,
+                    subdirs=["reference.7z"], remote_base=base,
+                )
         report = await baked_in_sandbox.stage_reference(
             sandbox,
             task_data,
             source="baked_in_sandbox",
         )
+        if os.path.isfile(host_archive):
+            return {**report, "source": "local"}
         if not report.get("skipped"):
             logger.info(
                 "local: no host reference for %s; used baked reference.7z",
@@ -306,7 +326,7 @@ async def stage_reference(
     if provider == "docker":
         await _docker_cp(ref, sandbox, target)
     else:
-        await _proxmox_copy_dirs(
+        await _cua_copy_paths(
             sandbox,
             host_task_dir=host,
             subdirs=["reference"],

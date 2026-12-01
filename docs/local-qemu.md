@@ -272,11 +272,36 @@ or guest IPv6 egress. Existing VM connections are not migrated. The service and
 rules are not installed for boot; run start again after reboot. Host-side runner
 image and base-disk downloads do not use this guest network.
 
+## Host-local task data
+
+QEMU supports host-local task data in the environment YAML:
+
+```yaml
+task_data_source: local:/absolute/path/to/task-data
+```
+
+The host directory uses `<domain>/<task>/<variant>/` with `input/`, optional
+`software/`, and optional `reference/` or `reference.7z`. Task metadata must
+declare `requires_task_data: true` and the matching domain, task and variant.
+An authoring package at `./task/` can be mapped into this layout with symlinks
+for its `input/`, `software/` and `reference.7z` entries.
+
+Before task setup, the runner archives only `input/` and `software/`, uploads
+bounded chunks through the guest CUA API, and extracts them in the task data
+directory. This is a copy into the disposable guest, not a live host mount;
+the shared base qcow2 is not modified. Guest extraction requires `tar` on
+Linux or `tar.exe` on Windows. Upload staging files are removed after extraction.
+
+Plaintext `reference/` or a host `reference.7z` is copied only after the solver
+finishes, before evaluation. Host archives use the existing
+`ALE_REFERENCE_ARCHIVE_PASSWORD` environment variable to decrypt. If the host
+provides neither form, the existing baked encrypted reference fallback remains
+available. The previous `baked_in_sandbox` mode is still supported; switching
+an environment to `local:` must be explicit.
+
 ## Initial limitations
 
 - GPU tasks are not supported. PCIe passthrough requires IOMMU/VFIO host setup,
   a dedicated GPU, QEMU `vfio-pci` configuration, and matching guest drivers.
-- `task_data_source: local:...` is not supported. The initial provider expects
-  input, software, and encrypted reference data to be baked into the qcow2.
 - The host does not enforce a global CPU or memory admission policy. Set ALE
   `concurrency` conservatively for the available machine resources.
