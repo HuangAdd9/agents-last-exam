@@ -39,10 +39,12 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import httpx
 import requests
+
+if TYPE_CHECKING:
+    import httpx
 
 OS = Literal["linux", "windows"]
 ReleaseMode = Literal["delete", "stop", "keep"]
@@ -305,6 +307,9 @@ class SandboxHandle:
         Incomplete downloads leave an existing destination unchanged and remove
         their temporary file. No background thread can publish after cancellation.
         """
+        # This host-side transport is not needed by the shipped guest runtime.
+        import httpx
+
         target = Path(local_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None

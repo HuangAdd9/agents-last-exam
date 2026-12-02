@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from typing import ClassVar
 
+import httpx
 import pytest
 
 from ale_run.base_interface import sandbox as module
@@ -62,7 +63,7 @@ async def test_async_download_commits_only_complete_file(tmp_path, monkeypatch):
         + "\n\n"
     ).encode()
     _Client.responses = [_Response([event])]
-    monkeypatch.setattr(module.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
     target = tmp_path / "result.bin"
     assert await module.SandboxHandle.download_to_local(_sandbox(), "/out", str(target), timeout=1)
     assert target.read_bytes() == content
@@ -80,7 +81,7 @@ async def test_async_download_cancellation_removes_temp_and_preserves_target(tmp
             yield b""
 
     _Client.responses = [_BlockedResponse([])]
-    monkeypatch.setattr(module.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
     task = asyncio.create_task(
         module.SandboxHandle.download_to_local(_sandbox(), "/out", str(target), timeout=10),
     )
@@ -132,7 +133,7 @@ async def test_chunked_download_failure_preserves_previous_submission(tmp_path, 
         _Response([b'data: {"success":true,"content_b64":"YWJj"}\n\n']),
         _Response([b'data: {"success":false}\n\n']),
     ]
-    monkeypatch.setattr(module.httpx, 'AsyncClient', _Client)
+    monkeypatch.setattr(httpx, 'AsyncClient', _Client)
     monkeypatch.setattr(module, '_DOWNLOAD_CHUNK_BYTES', 3)
     target = tmp_path / 'result.bin'
     target.write_bytes(b'old')
