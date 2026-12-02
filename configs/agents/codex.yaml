@@ -16,6 +16,17 @@ config:
   # "direct": direct OpenAI via OPENAI_API_KEY.
   provider: openrouter
 
+  # To preserve a native Codex gateway identity, set provider: custom and:
+  # model_provider_name: codex-lb
+  # model_provider_config:
+  #   name: openai
+  #   base_url: https://example.test/backend-api/codex
+  #   wire_api: responses
+  #   env_key: CODEX_LB_API_KEY
+  #   requires_openai_auth: false
+  #   supports_websockets: true
+  # api_key: ${env:CODEX_LB_API_KEY}
+
   # Custom OpenAI-compatible gateway base URL for the openrouter routing path
   # (codex speaks the Responses API wire). null = OpenRouter default
   # (https://openrouter.ai/api/v1). e.g. Volcengine Ark:

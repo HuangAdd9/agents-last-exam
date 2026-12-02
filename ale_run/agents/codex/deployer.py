@@ -357,6 +357,8 @@ class CodexDeployer(BaseAgentDeployer):
         is_openrouter = (cfg.provider == "openrouter")
         if is_openrouter:
             preamble += 'model_provider = "openrouter"\n'
+        elif cfg.provider == "custom":
+            preamble += f'model_provider = {json.dumps(cfg.model_provider_name)}\n'
 
         # Model catalog (models not in codex's bundled catalog). Write the shipped catalog
         # content to ~/.codex/model_catalog.json and point config.toml at it via
@@ -421,6 +423,19 @@ class CodexDeployer(BaseAgentDeployer):
                 config_toml += f'experimental_bearer_token = "{cfg.api_key}"\n'
             else:
                 config_toml += 'env_key = "OPENROUTER_API_KEY"\n'
+
+        if cfg.provider == "custom":
+            settings = dict(cfg.model_provider_config)
+            settings.setdefault("name", cfg.model_provider_name)
+            settings.setdefault("wire_api", "responses")
+            if cfg.api_key:
+                # The host-resolved credential travels with the agent config;
+                # its original env variable need not exist in the guest VM.
+                settings.pop("env_key", None)
+                settings["experimental_bearer_token"] = cfg.api_key
+            config_toml += f'\n[model_providers.{json.dumps(cfg.model_provider_name)}]\n'
+            for key, value in settings.items():
+                config_toml += f'{key} = {json.dumps(value, ensure_ascii=False)}\n'
 
         # Feature overrides → codex [features] map (== tool surface). Each entry
         # force-enables (true) or force-disables (false) a codex feature; an
@@ -907,22 +922,24 @@ class CodexDeployer(BaseAgentDeployer):
             env[k] = v
 
         # Provider-driven routing (explicit, not model-name heuristic).
-        if cfg.provider == "openrouter":
+        if cfg.provider in {"openrouter", "custom"}:
             # OpenRouter: needs OPENROUTER_API_KEY, clear OPENAI_API_KEY
             # to avoid confusion. When a literal cfg.api_key is supplied (e.g.
             # for an Ark base_url override) the key travels in config.toml as
             # experimental_bearer_token, so OPENROUTER_API_KEY is not required.
-            or_key = env.get("OPENROUTER_API_KEY", "")
+            key_env = (
+                cfg.model_provider_config.get("env_key", "")
+                if cfg.provider == "custom" else "OPENROUTER_API_KEY"
+            )
+            or_key = env.get(key_env, "")
             if not or_key and not cfg.api_key:
                 raise RuntimeError(
-                    "codex: provider=openrouter but OPENROUTER_API_KEY is "
-                    "not set. Export it or pass it via executor env before "
-                    "launch()."
+                    f"codex: provider={cfg.provider} requires api_key or its configured env_key"
                 )
             # Remove direct OpenAI keys to avoid routing confusion
-            env.pop("OPENAI_API_KEY", None)
-            env.pop("CODEX_API_KEY", None)
-            env.pop("OPENAI_BASE_URL", None)
+            for variable in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+                if variable != key_env:
+                    env.pop(variable, None)
         elif cfg.provider == "direct":
             # Direct OpenAI routing
             oai_key = env.get("OPENAI_API_KEY", "")
@@ -949,7 +966,7 @@ class CodexDeployer(BaseAgentDeployer):
         else:
             raise RuntimeError(
                 f"codex: unknown provider {cfg.provider!r} "
-                "(expected 'openrouter', 'direct', or 'chatgpt')"
+                "(expected 'openrouter', 'custom', 'direct', or 'chatgpt')"
             )
 
         if cfg.proxy_url:

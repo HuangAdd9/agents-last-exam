@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -65,6 +66,8 @@ class CodexConfig:
         Requires OPENROUTER_API_KEY.
       - ``"direct"`` → direct OpenAI routing via OPENAI_API_KEY.
         Requires OPENAI_API_KEY.
+      - ``"custom"`` → native model_provider_name/model_provider_config,
+        authenticated through api_key or the provider's env_key.
       - ``"chatgpt"`` → OpenAI routing with a ChatGPT subscription login.
         Requires CODEX_AUTH_JSON, supplied by the rollout account selector.
     Missing the required key for the chosen provider is a hard error."""
@@ -77,6 +80,13 @@ class CodexConfig:
     ``<base_url>/responses``. For Volcengine Ark use
     ``https://ark.cn-beijing.volces.com/api/v3`` and an Ark ``ep-...`` endpoint
     id as ``model``."""
+
+    model_provider_name: str = "custom"
+    """Native Codex provider identifier used when ``provider=custom``."""
+
+    model_provider_config: dict[str, str | bool | int] = field(default_factory=dict)
+    """Native Responses provider settings, preserved in config.toml. Secrets
+    belong in ``api_key`` so the framework's credential redaction still applies."""
 
     proxy_url: str | None = None
     """Optional HTTP proxy used only by the Codex child process. The deployer
@@ -183,6 +193,23 @@ class CodexConfig:
     rate_limit_backoff_max_s: float = 240.0
 
     def __post_init__(self) -> None:
+        if self.provider == "custom":
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", self.model_provider_name):
+                raise ValueError("model_provider_name must be a nonempty provider identifier")
+            if not isinstance(self.model_provider_config, dict):
+                raise TypeError("model_provider_config must be a dictionary")
+            for key, value in self.model_provider_config.items():
+                if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+                    raise ValueError("model_provider_config keys must be TOML identifiers")
+                if key == "experimental_bearer_token":
+                    raise ValueError("Supply provider credentials through api_key")
+                if not isinstance(value, (str, bool, int)):
+                    raise TypeError("model_provider_config values must be strings, booleans or integers")
+            if not self.model_provider_config.get("base_url"):
+                raise ValueError("provider=custom requires model_provider_config.base_url")
+            if self.model_provider_config.get("wire_api", "responses") != "responses":
+                raise ValueError("Custom Codex providers must use the responses wire API")
+
         if (
             isinstance(self.rate_limit_resume_retries, bool)
             or not isinstance(self.rate_limit_resume_retries, int)
