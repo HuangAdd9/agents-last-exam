@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -41,7 +42,9 @@ from ale_run.base_interface import (
     TrajectoryBuilder,
 )
 
+from .accounting import TOKEN_FIELDS, MessageUsage
 from .config import ClaudeCodeConfig
+from .progress import ClaudeProgress
 from .telemetry import ClaudeCodeOtelCollector, recover_telemetry_artifacts
 
 logger = logging.getLogger(__name__)
@@ -118,6 +121,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         "transcript.jsonl",
         "stderr.log",
         "otel_requests.jsonl",
+        "progress.jsonl",
     )
 
     @property
@@ -286,7 +290,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
 
         # Reset prior-run files so the puller's "rotation detected" logic
         # sees a clean slate.
-        for f in (transcript_file, stderr_log, pid_file):
+        for f in (transcript_file, stderr_log, pid_file, wd / "progress.json", wd / "progress.jsonl"):
             if f.exists():
                 try:
                     f.unlink()
@@ -313,6 +317,8 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         result_event = None
         result_seen_at = None
         reclaimed_after_result = False
+        progress = ClaudeProgress(wd)
+        progress.write()
         try:
             # Open output files; subprocess inherits the descriptors and the
             # parent's references can close after spawn (the child keeps them).
@@ -340,36 +346,26 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
             # budget fires we are cancelled mid-await; reap the child before
             # propagating so it cannot outlive the run.
             try:
-                with transcript_file.open("rb") as transcript:
-                    while proc.poll() is None:
-                        while result_event is None:
-                            offset = transcript.tell()
-                            line = transcript.readline()
-                            if not line or not line.endswith(b"\n"):
-                                transcript.seek(offset)
-                                break
-                            try:
-                                event = json.loads(line)
-                            except (ValueError, UnicodeDecodeError):
-                                continue
-                            if isinstance(event, dict) and event.get("type") == "result":
-                                result_event = event
-                                result_seen_at = time.monotonic()
-                        if (result_seen_at is not None
-                                and time.monotonic() - result_seen_at >= _RESULT_EXIT_GRACE_S):
-                            logger.warning("claude_code: final result received; reclaiming stalled CLI")
-                            reclaimed_after_result = True
-                            try:
-                                proc.terminate()
-                            except ProcessLookupError:
-                                pass
-                            try:
-                                await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
-                            break
-                        await asyncio.sleep(_POLL_INTERVAL_S)
+                while proc.poll() is None:
+                    progress.poll(transcript_file)
+                    if result_event is None and progress.result is not None:
+                        result_event = progress.result
+                        result_seen_at = time.monotonic()
+                    if (result_seen_at is not None
+                            and time.monotonic() - result_seen_at >= _RESULT_EXIT_GRACE_S):
+                        logger.warning("claude_code: final result received; reclaiming stalled CLI")
+                        reclaimed_after_result = True
+                        try:
+                            proc.terminate()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
+                        break
+                    await asyncio.sleep(_POLL_INTERVAL_S)
             except asyncio.CancelledError:
                 try:
                     proc.terminate()
@@ -384,7 +380,15 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
                         proc.kill()
                     except ProcessLookupError:
                         pass
+                progress.poll(transcript_file)
+                progress.finish("cancelled")
                 raise
+        except Exception as exc:
+            if transcript_file.exists():
+                progress.poll(transcript_file)
+            progress.state["error_type"] = type(exc).__name__
+            progress.finish("failed")
+            raise
         finally:
             # Stop the collector so it drains the final batch and writes the
             # derived telemetry files, whether the run completed or was killed.
@@ -394,12 +398,16 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         duration_s = time.monotonic() - t0
         exit_code = proc.returncode
         status = "completed" if exit_code == 0 else "failed"
+        progress.poll(transcript_file)
+        if progress.result is not None and progress.result.get("is_error"):
+            status = "failed"
         if reclaimed_after_result:
             status = (
                 "completed" if result_event.get("subtype") == "success"
                 and result_event.get("is_error") is False else "failed"
             )
         error: str | None = None
+        progress.finish(status)
         if status == "failed":
             error = self._diagnose_failure(
                 stderr_log=stderr_log,
@@ -436,6 +444,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
             claude_path,
             "-p", "-",
             "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages",
             "--mcp-config", mcp_config,
             "--model", cfg.model,
         ]
@@ -630,6 +639,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
             return
 
         raw = transcript_file.read_text(encoding="utf-8", errors="replace")
+        usage_tracker = MessageUsage()
         for line in raw.splitlines():
             line = line.strip()
             if not line:
@@ -638,19 +648,31 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            cls._consume_event(event, builder)
+            if isinstance(event, dict):
+                cls._consume_event(event, builder, usage_tracker)
 
-        # Usage/cost reconciliation. Claude Code reports the AUTHORITATIVE
-        # cumulative usage (`usage`) + `total_cost_usd` on the final `result`
-        # event. Per-message `usage` is frequently all-zero over OpenRouter (the
-        # CLI doesn't get token counts back from a non-Anthropic gateway), so the
-        # per-step sum alone would be 0. Add a reconciliation step carrying the
-        # DELTA between the result-event cumulative and whatever per-step metrics
-        # already summed, plus the full cost — so the trajectory's final_metrics
-        # equal the result-event total on OpenRouter AND don't double-count on a
-        # direct Anthropic run where per-message usage IS populated.
+        # Result usage is the CLI's cumulative report. It can be lower than
+        # partial/retried message totals; final overrides must allow corrections
+        # in either direction without inventing negative per-step token counts.
         result = builder.trajectory.extra.get("result") or {}
         ru = result.get("usage") or {}
+        reported = {target: ru[source] for source, target in TOKEN_FIELDS.items()
+                    if type(ru.get(source)) is int and ru[source] >= 0}
+        authoritative = {**usage_tracker.totals(), **reported}
+        builder.override_final_metrics(**{"total_" + key: value for key, value in authoritative.items()})
+        cost = result.get("total_cost_usd")
+        valid_cost = isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+        if valid_cost:
+            builder.override_final_metrics(total_cost_usd=cost)
+        else:
+            builder.mark_cost_unavailable()
+        builder.trajectory.extra["usage_accounting"] = {
+            "source": "cli_result" if reported else "reported_message_usage",
+            "has_final_result": bool(result), "message_totals": usage_tracker.totals(),
+            "result_totals": reported, "billing_verified": False,
+            "field_sources": {key: "cli_result" if key in reported else "reported_message_usage"
+                              for key in authoritative},
+        }
         if ru or result.get("total_cost_usd") is not None:
             si = so = scr = scc = 0
             for s in builder.trajectory.steps:
@@ -664,11 +686,11 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
                 source="system",
                 message=None,
                 metrics=StepMetrics(
-                    input_tokens=max((ru.get("input_tokens") or 0) - si, 0),
-                    output_tokens=max((ru.get("output_tokens") or 0) - so, 0),
-                    cache_read_tokens=max((ru.get("cache_read_input_tokens") or 0) - scr, 0),
-                    cache_creation_tokens=max((ru.get("cache_creation_input_tokens") or 0) - scc, 0),
-                    cost_usd=result.get("total_cost_usd"),
+                    input_tokens=max(reported.get("input_tokens", si) - si, 0),
+                    output_tokens=max(reported.get("output_tokens", so) - so, 0),
+                    cache_read_tokens=max(reported.get("cache_read_tokens", scr) - scr, 0),
+                    cache_creation_tokens=max(reported.get("cache_creation_tokens", scc) - scc, 0),
+                    cost_usd=cost if valid_cost else None,
                 ),
                 extra={"usage_reconciliation": True},
             )
@@ -680,14 +702,20 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
             "telemetry_path": str(work_dir / "telemetry.jsonl"),
             "telemetry_metrics_path": str(work_dir / "telemetry_metrics.jsonl"),
             "telemetry_summary_path": str(work_dir / "telemetry_summary.json"),
+            "progress_path": str(work_dir / "progress.json"),
+            "progress_log_path": str(work_dir / "progress.jsonl"),
         })
 
     @classmethod
-    def _consume_event(cls, event: dict, builder: TrajectoryBuilder) -> None:
+    def _consume_event(cls, event: dict, builder: TrajectoryBuilder, usage_tracker=None) -> None:
         first_new_step = len(builder.trajectory.steps)
         etype = event.get("type")
         if etype == "assistant":
             cls._consume_assistant(event, builder)
+            if usage_tracker is not None:
+                usage_tracker.observe(event, builder.trajectory.steps[-1])
+        elif etype == "stream_event" and usage_tracker is not None:
+            usage_tracker.observe(event)
         elif etype == "user":
             cls._consume_user(event, builder)
         elif etype == "system":
@@ -705,11 +733,14 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         message = event.get("message", {}) or {}
         content_blocks = message.get("content", []) or []
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         for block in content_blocks:
             btype = block.get("type")
             if btype == "text":
                 text_parts.append(block.get("text", ""))
+            elif btype == "thinking":
+                reasoning_parts.append(block.get("thinking", ""))
             elif btype == "tool_use":
                 tool_calls.append(ToolCall(
                     id=block.get("id") or "",
@@ -726,6 +757,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         builder.add_step(
             source="agent",
             message="\n".join(p for p in text_parts if p) or None,
+            reasoning="\n".join(p for p in reasoning_parts if p) or None,
             tool_calls=tool_calls,
             metrics=metrics,
             extra={"stop_reason": message.get("stop_reason")},
