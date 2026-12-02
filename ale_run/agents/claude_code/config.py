@@ -21,8 +21,10 @@ Typical usage::
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import ClassVar
+
 
 @dataclass
 class ClaudeCodeConfig:
@@ -66,6 +68,15 @@ class ClaudeCodeConfig:
     passthrough whitelist change needed and no collision with a real shell key.
     For ``openrouter`` it becomes ANTHROPIC_AUTH_TOKEN; for ``direct``,
     ANTHROPIC_API_KEY."""
+
+    api_timeout_s: float | None = None
+    """API response-header/non-streaming deadline. Not an episode budget."""
+    stream_idle_timeout_s: float | None = None
+    """Event watchdog threshold; explicit values must be at least 300s."""
+    byte_stream_idle_timeout_s: float | None = None
+    """Wire watchdog threshold, including heartbeat bytes; range 10..1800s."""
+    force_body_idle_timeout: bool | None = None
+    """Override the CLI's independent body-idle timer. None preserves its default."""
 
     # ---- CLI knobs ----
     max_budget_usd: float | None = None
@@ -134,6 +145,19 @@ class ClaudeCodeConfig:
     upgrade images with an older claude pre-baked."""
 
     def __post_init__(self) -> None:
+        for name, low, high in (
+            ("api_timeout_s", 0.001, float("inf")),
+            ("stream_idle_timeout_s", 300, float("inf")),
+            ("byte_stream_idle_timeout_s", 10, 1800),
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not low <= value <= high
+            ):
+                raise ValueError(f"{name} must be finite and within {low}..{high}")
+        if self.force_body_idle_timeout is not None and not isinstance(self.force_body_idle_timeout, bool):
+            raise ValueError("force_body_idle_timeout must be boolean or None")
         if self.context_window is not None and self.context_window <= 0:
             raise ValueError("context_window must be positive")
         if self.auto_compact_token_limit is not None and self.auto_compact_token_limit <= 0:

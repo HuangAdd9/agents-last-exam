@@ -96,7 +96,7 @@ def _installed_version(claude_path: str) -> str | None:
     try:
         probe = subprocess.run(
             [claude_path, "--version"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=60, check=False,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -316,9 +316,9 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         try:
             # Open output files; subprocess inherits the descriptors and the
             # parent's references can close after spawn (the child keeps them).
-            with open(prompt_file, "rb") as pin, \
-                 open(transcript_file, "wb") as tout, \
-                 open(stderr_log, "wb") as terr:
+            with prompt_file.open("rb") as pin, \
+                 transcript_file.open("wb") as tout, \
+                 stderr_log.open("wb") as terr:
                 proc = await asyncio.to_thread(
                     subprocess.Popen,
                     argv,
@@ -328,7 +328,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
                     env=env,
                     cwd=str(wd),
                     # Detach: child outlives any incidental signal sent to us.
-                    start_new_session=True if hasattr(os, "setsid") else False,
+                    start_new_session=hasattr(os, "setsid"),
                 )
             pid_file.write_text(str(proc.pid), encoding="ascii")
             logger.info("claude_code: spawned pid=%s argv0=%s", proc.pid, argv[0])
@@ -379,7 +379,7 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
                     await asyncio.wait_for(
                         asyncio.to_thread(proc.wait), timeout=_TERM_GRACE_S,
                     )
-                except (asyncio.TimeoutError, asyncio.CancelledError):
+                except (TimeoutError, asyncio.CancelledError):
                     try:
                         proc.kill()
                     except ProcessLookupError:
@@ -471,6 +471,21 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         # the local executor case where install() may not have triggered it.
         for k, v in (self.executor.env or {}).items():
             env[k] = v
+
+        for field, variable in (
+            ("api_timeout_s", "API_TIMEOUT_MS"),
+            ("stream_idle_timeout_s", "CLAUDE_STREAM_IDLE_TIMEOUT_MS"),
+            ("byte_stream_idle_timeout_s", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"),
+        ):
+            value = getattr(cfg, field)
+            if value is not None:
+                env[variable] = str(round(value * 1000))
+        if cfg.stream_idle_timeout_s is not None:
+            env["CLAUDE_ENABLE_STREAM_WATCHDOG"] = "1"
+        if cfg.byte_stream_idle_timeout_s is not None:
+            env["CLAUDE_ENABLE_BYTE_WATCHDOG"] = "1"
+        if cfg.force_body_idle_timeout is not None:
+            env["API_FORCE_IDLE_TIMEOUT"] = "1" if cfg.force_body_idle_timeout else "0"
 
         if cfg.context_window is not None:
             env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(cfg.context_window)
