@@ -382,7 +382,7 @@ async def test_acquire_creates_overlay_and_returns_guest_handle(
     assert sandbox.metadata["vcpus"] == 4
     assert sandbox.metadata["memory_gb"] == 8
     assert sandbox.metadata["novnc_url"] == "http://127.0.0.1:18000"
-    assert sandbox.metadata["runner_image"] == "agentslastexam/ale-qemu:0.3.0"
+    assert sandbox.metadata["runner_image"] == "agentslastexam/ale-qemu:0.2.0"
     provenance = json.loads(json.dumps(sandbox.metadata["image_provenance"]))
     assert provenance == {
         "provider": "qemu",
@@ -392,7 +392,7 @@ async def test_acquire_creates_overlay_and_returns_guest_handle(
         "base_qcow2": str(base_qcow2),
         "size_bytes": 5,
         "mtime_ns": base_qcow2.stat().st_mtime_ns,
-        "runner_image": "agentslastexam/ale-qemu:0.3.0",
+        "runner_image": "agentslastexam/ale-qemu:0.2.0",
         "runner_image_id": "sha256:runner-digest",
         **({"source_metadata": source_metadata} if source_metadata else {}),
     }
@@ -409,20 +409,22 @@ async def test_acquire_creates_overlay_and_returns_guest_handle(
         call[:5] == ("run", "--rm", "--pull=missing", "--entrypoint", "qemu-img")
         for call in docker_calls
     )
-    start_call = next(call for call in docker_calls if call[:2] == ("run", "-d"))
+    (start_call,) = [call for call in docker_calls if call[:2] == ("run", "-d")]
     assert "--pull=missing" in start_call
     assert "--device=/dev/kvm" in start_call
     assert f"type=bind,src={base_qcow2},dst=/images/base.qcow2,readonly" in start_call
     assert f"type=bind,src={exchange_dir},dst=/shared" in start_call
     assert "RAM_SIZE=8G" in start_call
     assert "CPU_CORES=4" in start_call
-    assert start_call[-1] == "agentslastexam/ale-qemu:0.3.0"
+    assert start_call[-1] == "agentslastexam/ale-qemu:0.2.0"
 
 
 @pytest.mark.asyncio
-async def test_linux_runner_uses_guest_desktop_and_disables_samba(
+@pytest.mark.parametrize("runner_image", [None, "agentslastexam/ale-qemu:0.3.0"])
+async def test_linux_runner_uses_custom_desktop_only_with_custom_runner(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    runner_image: str | None,
 ) -> None:
     calls: list[tuple[str, ...]] = []
 
@@ -443,6 +445,7 @@ async def test_linux_runner_uses_guest_desktop_and_disables_samba(
             "image": "ale-ubuntu22",
             "disk_source": str(base_qcow2),
             "root": str(tmp_path / "qemu"),
+            "runner_image": runner_image,
         }
     )
 
@@ -450,7 +453,6 @@ async def test_linux_runner_uses_guest_desktop_and_disables_samba(
         snapshot=snapshot,
         name="ale-qemu-linux-test",
         task_id="demo/hello",
-        guest_os="linux",
         base_qcow2=base_qcow2,
         storage_dir=storage_dir,
         exchange_dir=exchange_dir,
@@ -460,10 +462,9 @@ async def test_linux_runner_uses_guest_desktop_and_disables_samba(
     )
 
     start_call = calls[0]
-    assert "ALE_VNC_TARGET=172.30.0.2:5900" in start_call
-    assert "DISPLAY=disabled" in start_call
-    assert "SAMBA=N" in start_call
-    assert "BOOT_MODE=uefi" in start_call
+    assert start_call[-1] == (runner_image or "agentslastexam/ale-qemu:0.2.0")
+    for option in ("ALE_VNC_TARGET=172.30.0.2:5900", "DISPLAY=disabled", "SAMBA=N", "BOOT_MODE=uefi"):
+        assert (option in start_call) == (runner_image is not None)
 
 
 @pytest.mark.asyncio

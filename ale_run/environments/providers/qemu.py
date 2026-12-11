@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import shutil
 import stat
 import subprocess
@@ -32,7 +31,8 @@ logger = logging.getLogger(__name__)
 
 RunnerPullPolicy = Literal["always", "missing", "never"]
 
-_DEFAULT_RUNNER_IMAGE = "agentslastexam/ale-qemu:0.3.0"
+_DEFAULT_RUNNER_IMAGE = "agentslastexam/ale-qemu:0.2.0"
+_LINUX_DESKTOP_RUNNER_IMAGE = "agentslastexam/ale-qemu:0.3.0"
 _DEFAULT_CUA_PORT = 5000
 _DEFAULT_NOVNC_PORT = 8006
 _CONTAINER_PREFIX = "ale-qemu"
@@ -45,9 +45,6 @@ _SLOT_CLEANUP_ATTEMPTS = 3
 _SLOT_CLEANUP_RETRY_S = 0.25
 _DEFAULT_GUEST_MTU = 1500
 _MIN_IPV4_MTU = 576
-_PAPERLESS_URL = "http://host.lan:8000"
-_PAPERLESS_BIND_IP = "172.30.0.1"
-_PINNED_OCI_RE = re.compile(r"(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,8 +67,6 @@ class QemuSnapshotConfig:
     readiness_poll_interval_s: float = 5
     tools_archive: Path | None = None
     tools_sha256: str | None = None
-    paperless_image: str | None = None
-    paperless_broker_image: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,13 +277,6 @@ def _build_snapshot_config(raw: dict[str, Any]) -> QemuSnapshotConfig:
     ):
         raise ValueError("qemu tools_archive requires a pinned tools_sha256")
 
-    paperless_image = raw.get("paperless_image")
-    broker_image = raw.get("paperless_broker_image")
-    if paperless_image is not None or broker_image is not None:
-        if not all(isinstance(ref, str) and _PINNED_OCI_RE.fullmatch(ref)
-                   for ref in (paperless_image, broker_image)):
-            raise ValueError("qemu Paperless requires digest-pinned web and broker images")
-
     return QemuSnapshotConfig(
         image=str(raw["image"]),
         disk_source=disk_source,
@@ -306,8 +294,6 @@ def _build_snapshot_config(raw: dict[str, Any]) -> QemuSnapshotConfig:
         readiness_poll_interval_s=readiness_poll_interval_s,
         tools_archive=_expand_path(str(tools_archive)) if tools_archive else None,
         tools_sha256=str(tools_sha256) if tools_sha256 else None,
-        paperless_image=paperless_image,
-        paperless_broker_image=broker_image,
     )
 
 
@@ -478,9 +464,8 @@ async def _wait_cua_or_container_exit(
     return ready_task.result()
 
 
-async def _remove_container(container_name: str, *, volumes: bool = False) -> None:
-    flags = ("-f", "-v") if volumes else ("-f",)
-    rc, _, remove_error = await _run_docker("rm", *flags, container_name, check=False)
+async def _remove_container(container_name: str) -> None:
+    rc, _, remove_error = await _run_docker("rm", "-f", container_name, check=False)
     if rc == 0:
         return
     inspect_rc, _, inspect_error = await _run_docker(
@@ -494,61 +479,6 @@ async def _remove_container(container_name: str, *, volumes: bool = False) -> No
         f"failed to remove QEMU container {container_name}; preserving its disk: "
         f"{remove_error or inspect_error}"
     )
-
-
-def _paperless_containers(name: str) -> tuple[str, str]:
-    return f"{name}-paperless", f"{name}-paperless-broker"
-
-
-async def _start_paperless(sandbox: SandboxHandle, snapshot: QemuSnapshotConfig) -> None:
-    web, broker = _paperless_containers(sandbox.id)
-    common = ("run", "-d", "--pull=never", "--network", f"container:{sandbox.id}",
-              "--label", "io.agents-last-exam.service=paperless")
-    await _run_docker(*common, "--name", broker, "--memory=512m", str(snapshot.paperless_broker_image),
-                      "valkey-server", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no")
-    password = "Ale-" + secrets.token_urlsafe(18)
-    settings = {
-        "PAPERLESS_REDIS": "redis://127.0.0.1:6379",
-        "PAPERLESS_BIND_ADDR": _PAPERLESS_BIND_IP,
-        "PAPERLESS_PORT": "8000",
-        "PAPERLESS_URL": _PAPERLESS_URL,
-        "PAPERLESS_SECRET_KEY": secrets.token_urlsafe(48),
-        "PAPERLESS_ADMIN_USER": "ale",
-        "PAPERLESS_ADMIN_PASSWORD": password,
-        "PAPERLESS_TASK_WORKERS": "1",
-        "PAPERLESS_THREADS_PER_WORKER": "2",
-        "PAPERLESS_OCR_LANGUAGE": "eng",
-    }
-    env_args = [arg for key, value in settings.items() for arg in ("--env", f"{key}={value}")]
-    health = ("curl -fsS --max-time 4 -o /dev/null -H 'Host: host.lan:8000' "
-              f"http://{_PAPERLESS_BIND_IP}:8000/accounts/login/")
-    rc, _, stderr = await _run_docker(*common, "--name", web, "--memory=3g", "--cpus=2",
-                                     "--health-cmd", health,
-                                     *env_args, str(snapshot.paperless_image), check=False)
-    if rc:
-        raise RuntimeError(f"Paperless container could not start: {stderr}")
-    status_check = (
-        "import urllib.request; "
-        f"r=urllib.request.Request('http://{_PAPERLESS_BIND_IP}:8000/accounts/login/', "
-        "headers={'Host':'host.lan:8000'}); "
-        "assert urllib.request.urlopen(r, timeout=4).status == 200"
-    )
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        _, running, _ = await _run_docker("inspect", "--format", "{{.State.Running}}", web, check=False)
-        if running != "true":
-            break
-        rc, _, _ = await _run_docker("exec", web, "python3", "-c", status_check, check=False)
-        if rc == 0:
-            await sandbox.write_file(
-                r"C:\Users\Public\Desktop\Paperless-ngx login.txt",
-                f"Paperless-ngx\r\n{_PAPERLESS_URL}/\r\nUsername: ale\r\nPassword: {password}\r\n",
-            )
-            sandbox.metadata["paperless_url"] = _PAPERLESS_URL
-            return
-        await asyncio.sleep(3)
-    _, stdout, stderr = await _run_docker("logs", "--tail", "25", web, check=False)
-    raise RuntimeError(f"Paperless did not become ready: {stdout or stderr}")
 
 
 def _remove_slot_root(slot_root: Path) -> None:
@@ -619,8 +549,6 @@ class QemuProvider(Provider):
         from ..images import get as get_image
 
         image = get_image(snapshot.image)
-        if snapshot.paperless_image and image.os != "windows":
-            raise ValueError("Paperless desktop integration requires a Windows QEMU image")
         if spec.os and spec.os != image.os:
             logger.warning(
                 "os mismatch for %s: task declares %r but image %r is %r",
@@ -653,7 +581,6 @@ class QemuProvider(Provider):
                 snapshot=snapshot,
                 name=name,
                 task_id=spec.task_id,
-                guest_os=image.os,
                 base_qcow2=base_qcow2,
                 storage_dir=storage_dir,
                 exchange_dir=exchange_dir,
@@ -695,6 +622,7 @@ class QemuProvider(Provider):
             _, runner_image_id, _ = await _run_docker("inspect", "--format", "{{.Image}}", name)
             image_provenance["runner_image"] = snapshot.runner_image
             image_provenance["runner_image_id"] = runner_image_id
+            linux_9p = image.os == "linux" and snapshot.runner_image == _LINUX_DESKTOP_RUNNER_IMAGE
             metadata = {
                 "provider": "qemu",
                 "container_name": name,
@@ -702,8 +630,10 @@ class QemuProvider(Provider):
                 "base_qcow2": str(base_qcow2),
                 "overlay_qcow2": str(storage_dir / "data.qcow2"),
                 "exchange_host_dir": str(exchange_dir),
-                "exchange_guest_share": ("shared" if image.os == "linux" else r"\\host.lan\Data"),
-                "exchange_guest_transport": "9p" if image.os == "linux" else "smb",
+                "exchange_guest_share": (
+                    "//172.30.0.1/Data" if image.os == "linux" else r"\\host.lan\Data"
+                ),
+                "exchange_guest_transport": "smb",
                 "cua_port": cua_port,
                 "novnc_port": novnc_port,
                 "novnc_url": f"http://{client_host}:{novnc_port}",
@@ -714,8 +644,11 @@ class QemuProvider(Provider):
                 "vcpus": vcpus,
                 "memory_gb": memory_gb,
                 "runner_image": snapshot.runner_image,
-                "docker_network": snapshot.network or "bridge",
             }
+            if linux_9p:
+                metadata.update(exchange_guest_share="shared", exchange_guest_transport="9p")
+            if snapshot.network:
+                metadata["docker_network"] = snapshot.network
             sandbox = SandboxHandle(
                 id=name,
                 endpoint=cua_url,
@@ -723,8 +656,6 @@ class QemuProvider(Provider):
                 **image.sandbox_paths(),
                 metadata=metadata,
             )
-            if snapshot.paperless_image:
-                await _start_paperless(sandbox, snapshot)
             if snapshot.tools_archive is not None:
                 from ..prepared_tools import stage_tools
 
@@ -752,9 +683,6 @@ class QemuProvider(Provider):
             return sandbox
         except BaseException:
             try:
-                if snapshot.paperless_image and container_started:
-                    for container in _paperless_containers(name):
-                        await _remove_container(container, volumes=True)
                 if container_started:
                     await _remove_container(name)
                 await asyncio.to_thread(_remove_slot_root, slot_root)
@@ -850,17 +778,12 @@ class QemuProvider(Provider):
             return
         if mode == "stop":
             logger.info("Stopping QEMU sandbox %s", sandbox.id)
-            if sandbox.metadata.get("paperless_url"):
-                await _run_docker("stop", *_paperless_containers(sandbox.id))
             await _run_docker("stop", sandbox.id)
             return
         if mode != "delete":
             raise ValueError(f"unknown release mode: {mode!r}")
 
         logger.info("Deleting QEMU sandbox %s", sandbox.id)
-        if sandbox.metadata.get("paperless_url"):
-            for container in _paperless_containers(sandbox.id):
-                await _remove_container(container, volumes=True)
         await _remove_container(sandbox.id)
         slot_root = sandbox.metadata.get("slot_root")
         if slot_root:
@@ -1464,7 +1387,6 @@ class QemuProvider(Provider):
         snapshot: QemuSnapshotConfig,
         name: str,
         task_id: str,
-        guest_os: str,
         base_qcow2: Path,
         storage_dir: Path,
         exchange_dir: Path,
@@ -1515,19 +1437,22 @@ class QemuProvider(Provider):
             if driver != "bridge":
                 raise ValueError("qemu network must use the Docker bridge driver")
             run_args.extend(["--network", snapshot.network])
-        if guest_os == "linux":
-            run_args.extend(
-                [
-                    "--env",
-                    "ALE_VNC_TARGET=172.30.0.2:5900",
-                    "--env",
-                    "DISPLAY=disabled",
-                    "--env",
-                    "SAMBA=N",
-                    "--env",
-                    "BOOT_MODE=uefi",
-                ]
-            )
+        if snapshot.runner_image == _LINUX_DESKTOP_RUNNER_IMAGE:
+            from ..images import get as get_image
+
+            if get_image(snapshot.image).os == "linux":
+                run_args.extend(
+                    [
+                        "--env",
+                        "ALE_VNC_TARGET=172.30.0.2:5900",
+                        "--env",
+                        "DISPLAY=disabled",
+                        "--env",
+                        "SAMBA=N",
+                        "--env",
+                        "BOOT_MODE=uefi",
+                    ]
+                )
         run_args.append(snapshot.runner_image)
         await _run_docker(*run_args)
 
