@@ -1,6 +1,6 @@
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -89,6 +89,25 @@ def episode(tmp_path, monkeypatch):
     return SimpleNamespace(
         unit=unit, runner=runner, executor=executor, driver=driver, environment=environment
     )
+
+
+async def test_exploration_preserves_setup_and_omits_private_reference_and_judge(episode):
+    from ale_run.orchestration import runner
+
+    episode.executor.run_deployer.return_value = AgentRunResult(status="completed")
+    unit = replace(episode.unit, prompt_override="Explore the public material", skip_evaluation=True)
+
+    (result,) = await episode.runner.run([unit])
+
+    assert result.status == "completed"
+    assert result.score is None and result.eval_status == "not_executed"
+    assert episode.executor.run_deployer.call_args.kwargs["prompt"] == unit.prompt_override
+    lifecycle._stage_task_data.assert_awaited_once()
+    episode.driver.setup.assert_awaited_once()
+    assert list(runner.check_judges.call_args.args[0]) == []
+    lifecycle.stage_reference.assert_not_awaited()
+    episode.driver.evaluate.assert_not_awaited()
+    episode.environment.close_async.assert_awaited_once_with(mode="delete")
 
 
 @pytest.mark.parametrize("agent_status", ["completed", "timeout"])

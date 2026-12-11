@@ -281,6 +281,8 @@ async def run_one_unit(
                 machine_type=env.sandbox.metadata.get("machine_type"),
             )
 
+            if unit.prompt_override is not None:
+                task_meta["description"] = unit.prompt_override
             _append_prompt_suffix(
                 task_meta, prompt_suffix, sandbox_metadata=env.sandbox.metadata,
             )
@@ -518,55 +520,59 @@ async def run_one_unit(
                 run_dir=writer.run_dir,
             )
 
-            # 3b. STAGING_EVAL (simprun runner.py:_phase3_evaluate second half)
-            #     Pull reference data from GCS to the env if the task needs
-            #     it for scoring. Backends explicitly report missing
-            #     reference data; real staging errors abort evaluation.
-            env.set_phase("stage_reference")
-            await stage_reference(
-                env=env, provider=provider, artifacts=artifacts, task_meta=task_meta,
-                run_id=writer.run_id, task_id=unit.task_path, writer=writer,
-            )
-
-            # 3c. RUNNING_EVAL. Raw eval output is funnelled into
-            #     eval_result.json + run.json + trajectory.json — there is
-            #     no debug/ folder in the new spec, so simprun's
-            #     `debug/eval/result.json` raw dump has no destination here.
-            env.set_phase("evaluation")
-            eval_start = time.monotonic()
-            # End of the execution window (everything up to, but excluding, eval).
-            exec_ended = eval_start
-            try:
-                eval_out = await asyncio.wait_for(
-                    task_driver.evaluate(), timeout=eval_timeout_s,
+            if unit.skip_evaluation:
+                exec_ended = time.monotonic()
+                writer.emit_event("evaluation_skipped")
+            else:
+                # 3b. STAGING_EVAL (simprun runner.py:_phase3_evaluate second half)
+                #     Pull reference data from GCS to the env if the task needs
+                #     it for scoring. Backends explicitly report missing
+                #     reference data; real staging errors abort evaluation.
+                env.set_phase("stage_reference")
+                await stage_reference(
+                    env=env, provider=provider, artifacts=artifacts, task_meta=task_meta,
+                    run_id=writer.run_id, task_id=unit.task_path, writer=writer,
                 )
-                eval_duration_s = round(time.monotonic() - eval_start, 4)
-                if eval_out is None or eval_out.get("error"):
-                    eval_status = "failed"
-                    eval_error = (
-                        {"type": "Exception", "message": str(eval_out.get("error")),
-                         "traceback": str(eval_out.get("error"))}
-                        if eval_out
-                        else None
+
+                # 3c. RUNNING_EVAL. Raw eval output is funnelled into
+                #     eval_result.json + run.json + trajectory.json — there is
+                #     no debug/ folder in the new spec, so simprun's
+                #     `debug/eval/result.json` raw dump has no destination here.
+                env.set_phase("evaluation")
+                eval_start = time.monotonic()
+                # End of the execution window (everything up to, but excluding, eval).
+                exec_ended = eval_start
+                try:
+                    eval_out = await asyncio.wait_for(
+                        task_driver.evaluate(), timeout=eval_timeout_s,
                     )
-                else:
-                    eval_status = "success"
-                    score = _extract_score(eval_out)
-            except TimeoutError:
-                eval_duration_s = round(time.monotonic() - eval_start, 4)
-                # Eval ran out of wall-clock — treat as a timeout (not a failure)
-                # so the unit status is "timeout" and resume skips it.
-                eval_status = "timeout"
-                eval_error = {
-                    "type": "TimeoutError",
-                    "message": f"evaluate() exceeded {eval_timeout_s:g}s wall-clock",
-                }
-                logger.error("evaluate timed out after %gs for %s", eval_timeout_s, unit.slug)
-            except Exception as e:
-                eval_duration_s = round(time.monotonic() - eval_start, 4)
-                eval_status = "failed"
-                eval_error = err_dict(e)
-                logger.exception("evaluate raised for %s", unit.slug)
+                    eval_duration_s = round(time.monotonic() - eval_start, 4)
+                    if eval_out is None or eval_out.get("error"):
+                        eval_status = "failed"
+                        eval_error = (
+                            {"type": "Exception", "message": str(eval_out.get("error")),
+                             "traceback": str(eval_out.get("error"))}
+                            if eval_out
+                            else None
+                        )
+                    else:
+                        eval_status = "success"
+                        score = _extract_score(eval_out)
+                except TimeoutError:
+                    eval_duration_s = round(time.monotonic() - eval_start, 4)
+                    # Eval ran out of wall-clock — treat as a timeout (not a failure)
+                    # so the unit status is "timeout" and resume skips it.
+                    eval_status = "timeout"
+                    eval_error = {
+                        "type": "TimeoutError",
+                        "message": f"evaluate() exceeded {eval_timeout_s:g}s wall-clock",
+                    }
+                    logger.error("evaluate timed out after %gs for %s", eval_timeout_s, unit.slug)
+                except Exception as e:
+                    eval_duration_s = round(time.monotonic() - eval_start, 4)
+                    eval_status = "failed"
+                    eval_error = err_dict(e)
+                    logger.exception("evaluate raised for %s", unit.slug)
 
             # ============================================================
             # Trajectory finalize via deployer.parse_artifacts (LOG_SPEC §5)

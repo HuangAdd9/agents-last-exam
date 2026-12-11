@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ale_run.orchestration import judge_preflight
-from ale_run.orchestration.experiment_spec import EnvironmentSpec, ExperimentSpec, OutputSpec
+from ale_run.orchestration.experiment_spec import AgentSpec, EnvironmentSpec, ExperimentSpec, OutputSpec, RunUnit
 from ale_run.orchestration.runner import Runner
 from tasks.utils import evaluation
 
@@ -89,7 +89,7 @@ async def test_failed_probe_prevents_entire_batch_from_starting(monkeypatch, tmp
         name="preflight-test", output=OutputSpec(root=str(tmp_path)),
         environment=EnvironmentSpec(), agents=[], tasks=[],
     )
-    units = [SimpleNamespace(task_path="engineering/humanoid_wbc_policy_evaluation")]
+    units = [RunUnit("test", AgentSpec("test", "dummy"), "engineering/humanoid_wbc_policy_evaluation", 0)]
     with pytest.raises(evaluation.JudgeInfrastructureError, match="no sandboxes") as caught:
         await Runner(spec).run(units)
     assert "secret-key" not in str(caught.value)

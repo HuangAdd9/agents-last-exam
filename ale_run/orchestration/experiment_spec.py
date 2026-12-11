@@ -184,6 +184,8 @@ class RunUnit:
     agent_spec: AgentSpec
     task_path: str
     variant_index: int
+    prompt_override: str | None = None  # Replace the prompt sent to the agent.
+    skip_evaluation: bool = False      # Skip private data staging and the grader.
 
     @property
     def slug(self) -> str:

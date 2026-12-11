@@ -90,7 +90,7 @@ class Runner:
             return []
 
         await asyncio.to_thread(check_host_dependencies, (unit.task_path for unit in unit_list))
-        await check_judges(unit_list)
+        await check_judges(unit for unit in unit_list if not unit.skip_evaluation)
 
         self._output_root.mkdir(parents=True, exist_ok=True)
 

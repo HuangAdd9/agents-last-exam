@@ -348,6 +348,8 @@ class CodexDeployer(BaseAgentDeployer):
         # Build TOML content.
         # Top-level keys MUST appear before any [table] header in TOML.
         preamble = f'model_reasoning_effort = "{cfg.reasoning_effort}"\n'
+        if cfg.web_search is not None:
+            preamble += f"web_search = {json.dumps(cfg.web_search)}\n"
         if cfg.context_window is not None:
             preamble += f"model_context_window = {cfg.context_window}\n"
         if cfg.auto_compact_token_limit is not None:

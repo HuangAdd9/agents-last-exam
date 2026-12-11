@@ -171,6 +171,9 @@ class CodexConfig:
     # ``{"multi_agent_v2": True, "multi_agent": False}``.
     feature_overrides: dict[str, bool] = field(default_factory=dict)
 
+    web_search: str | None = None
+    """Optional Codex web search mode: disabled, cached, or live."""
+
     # Capture complete Codex OpenTelemetry logs for every run. The deployer
     # starts a run-local OTLP/HTTP receiver and stores raw requests, flattened
     # events, API-call timings, prompts, and tool arguments/results in work_dir.
