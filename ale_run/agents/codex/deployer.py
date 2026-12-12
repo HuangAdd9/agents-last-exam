@@ -199,10 +199,20 @@ class CodexDeployer(BaseAgentDeployer):
         """Install Codex CLI globally via npm."""
         npm = getattr(self, "_npm_path", None) or shutil.which("npm") or "npm"
         pkg = f"@openai/codex@{version}"
+        proxy_url = self.config.proxy_url
+        env = None
+        if proxy_url:
+            env = {
+                **os.environ,
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "npm_config_proxy": proxy_url,
+                "npm_config_https_proxy": proxy_url,
+            }
         proc = await asyncio.to_thread(
             subprocess.run,
             [npm, "install", "-g", "--force", pkg],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, timeout=300, env=env,
         )
         if proc.returncode != 0:
             raise RuntimeError(

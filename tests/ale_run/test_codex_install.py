@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -63,3 +66,33 @@ async def test_empty_patch_url_installs_and_uses_pinned_npm_codex(
     assert installed
     assert deployer._codex_path == "/usr/local/bin/codex"
     assert deployer.version == "0.153.4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_url", [None, "http://10.0.0.1:7890"])
+async def test_npm_install_uses_configured_proxy_only_for_install(monkeypatch, proxy_url):
+    config = CodexConfig(provider="chatgpt", proxy_url=proxy_url)
+    deployer = CodexDeployer(SimpleNamespace(config=config))
+    deployer._npm_path = "npm.cmd"
+    deployer._is_windows = True
+    monkeypatch.setenv("HTTPS_PROXY", "http://inherited:8080")
+    monkeypatch.setenv("npm_config_https_proxy", "http://inherited:8080")
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    monkeypatch.setattr("ale_run.agents.codex.deployer.subprocess.run", run)
+
+    await deployer._npm_install_codex("0.171.0")
+
+    install, prefix = run.call_args_list
+    assert install.args[0] == ["npm.cmd", "install", "-g", "--force", "@openai/codex@0.171.0"]
+    assert install.kwargs["timeout"] == 300
+    env = install.kwargs["env"]
+    if proxy_url is None:
+        assert env is None
+    else:
+        assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == proxy_url
+        assert env["npm_config_proxy"] == env["npm_config_https_proxy"] == proxy_url
+        assert env["NO_PROXY"] == "localhost"
+    assert prefix.args[0] == ["npm.cmd", "prefix", "-g"]
+    assert "env" not in prefix.kwargs
+    assert os.environ["HTTPS_PROXY"] == os.environ["npm_config_https_proxy"] == "http://inherited:8080"

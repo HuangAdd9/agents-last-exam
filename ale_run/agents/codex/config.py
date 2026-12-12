@@ -89,9 +89,8 @@ class CodexConfig:
     belong in ``api_key`` so the framework's credential redaction still applies."""
 
     proxy_url: str | None = None
-    """Optional HTTP proxy used only by the Codex child process. The deployer
-    exports it through HTTP_PROXY, HTTPS_PROXY, and ALL_PROXY while keeping
-    localhost in NO_PROXY so the CUA MCP bridge remains direct."""
+    """Optional HTTP proxy for installing Codex via npm and running the CLI.
+    The CLI keeps localhost in NO_PROXY so the CUA MCP bridge remains direct."""
 
     api_key: str | None = None
     """Literal API key for the ``base_url`` gateway. ``None`` ⇒ the key is read
