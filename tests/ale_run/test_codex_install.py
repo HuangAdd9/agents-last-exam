@@ -94,5 +94,24 @@ async def test_npm_install_uses_configured_proxy_only_for_install(monkeypatch, p
         assert env["npm_config_proxy"] == env["npm_config_https_proxy"] == proxy_url
         assert env["NO_PROXY"] == "localhost"
     assert prefix.args[0] == ["npm.cmd", "prefix", "-g"]
+    assert prefix.kwargs["timeout"] == 60
     assert "env" not in prefix.kwargs
     assert os.environ["HTTPS_PROXY"] == os.environ["npm_config_https_proxy"] == "http://inherited:8080"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codex_path", [None, r"C:\Users\User\AppData\Roaming\npm\codex.cmd"])
+async def test_windows_npm_prefix_timeout_after_install(monkeypatch, codex_path):
+    deployer = CodexDeployer(SimpleNamespace(config=CodexConfig(provider="chatgpt")))
+    deployer._npm_path = "npm.cmd"
+    deployer._is_windows = True
+    timeout = subprocess.TimeoutExpired(["npm.cmd", "prefix", "-g"], 60)
+    run = Mock(side_effect=[subprocess.CompletedProcess([], 0), timeout])
+    monkeypatch.setattr("ale_run.agents.codex.deployer.subprocess.run", run)
+    monkeypatch.setattr("ale_run.agents.codex.deployer.shutil.which", lambda _: codex_path)
+
+    if codex_path is None:
+        with pytest.raises(subprocess.TimeoutExpired):
+            await deployer._npm_install_codex("0.171.0")
+    else:
+        await deployer._npm_install_codex("0.171.0")

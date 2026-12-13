@@ -222,16 +222,25 @@ class CodexDeployer(BaseAgentDeployer):
         logger.info("codex: installed %s via npm", pkg)
 
         # Ensure npm bin dir is on PATH
-        sep = ";" if getattr(self, "_is_windows", False) else ":"
-        npm_prefix_proc = await asyncio.to_thread(
-            subprocess.run,
-            [npm, "prefix", "-g"],
-            capture_output=True, text=True, timeout=15,
-        )
+        is_windows = getattr(self, "_is_windows", False)
+        sep = ";" if is_windows else ":"
+        try:
+            npm_prefix_proc = await asyncio.to_thread(
+                subprocess.run,
+                [npm, "prefix", "-g"],
+                capture_output=True, text=True, timeout=60 if is_windows else 15,
+            )
+        except subprocess.TimeoutExpired:
+            # Windows bootstrap already adds the default npm bin directory to PATH.
+            # install() will still verify the discovered CLI against the pinned version.
+            if not is_windows or not shutil.which("codex"):
+                raise
+            logger.warning("codex: npm prefix lookup timed out; using the CLI on PATH")
+            return
         if npm_prefix_proc.returncode == 0:
             prefix = npm_prefix_proc.stdout.strip()
             # Windows drops global shims directly in the prefix; Linux uses bin/
-            npm_bin = prefix if getattr(self, "_is_windows", False) else os.path.join(prefix, "bin")
+            npm_bin = prefix if is_windows else os.path.join(prefix, "bin")
             if npm_bin and npm_bin not in os.environ.get("PATH", ""):
                 os.environ["PATH"] = f"{npm_bin}{sep}{os.environ.get('PATH', '')}"
 
