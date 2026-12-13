@@ -196,9 +196,12 @@ class CodexDeployer(BaseAgentDeployer):
         return probe.returncode == 0 and (probe.stdout or "").strip() == f"codex-cli {version}"
 
     async def _npm_install_codex(self, version: str) -> None:
-        """Install Codex CLI globally via npm."""
+        """Install Codex CLI globally and retain npm's debug and timing logs."""
         npm = getattr(self, "_npm_path", None) or shutil.which("npm") or "npm"
         pkg = f"@openai/codex@{version}"
+        logs_dir = Path(self.executor.work_dir) / "npm-logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("codex: npm install logs: %s", logs_dir)
         proxy_url = self.config.proxy_url
         env = None
         if proxy_url:
@@ -211,7 +214,7 @@ class CodexDeployer(BaseAgentDeployer):
             }
         proc = await asyncio.to_thread(
             subprocess.run,
-            [npm, "install", "-g", "--force", pkg],
+            [npm, "install", "-g", "--force", f"--logs-dir={logs_dir}", "--logs-max=10", "--timing", pkg],
             capture_output=True, text=True, timeout=300, env=env,
         )
         if proc.returncode != 0:

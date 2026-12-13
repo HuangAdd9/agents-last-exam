@@ -70,9 +70,10 @@ async def test_empty_patch_url_installs_and_uses_pinned_npm_codex(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_url", [None, "http://10.0.0.1:7890"])
-async def test_npm_install_uses_configured_proxy_only_for_install(monkeypatch, proxy_url):
+async def test_npm_install_uses_configured_proxy_only_for_install(tmp_path, monkeypatch, proxy_url):
     config = CodexConfig(provider="chatgpt", proxy_url=proxy_url)
-    deployer = CodexDeployer(SimpleNamespace(config=config))
+    work_dir = tmp_path / "codex run"
+    deployer = CodexDeployer(SimpleNamespace(config=config, work_dir=work_dir))
     deployer._npm_path = "npm.cmd"
     deployer._is_windows = True
     monkeypatch.setenv("HTTPS_PROXY", "http://inherited:8080")
@@ -84,7 +85,12 @@ async def test_npm_install_uses_configured_proxy_only_for_install(monkeypatch, p
     await deployer._npm_install_codex("0.171.0")
 
     install, prefix = run.call_args_list
-    assert install.args[0] == ["npm.cmd", "install", "-g", "--force", "@openai/codex@0.171.0"]
+    logs_dir = work_dir / "npm-logs"
+    assert logs_dir.is_dir()
+    assert install.args[0] == [
+        "npm.cmd", "install", "-g", "--force", f"--logs-dir={logs_dir}",
+        "--logs-max=10", "--timing", "@openai/codex@0.171.0",
+    ]
     assert install.kwargs["timeout"] == 300
     env = install.kwargs["env"]
     if proxy_url is None:
@@ -100,9 +106,30 @@ async def test_npm_install_uses_configured_proxy_only_for_install(monkeypatch, p
 
 
 @pytest.mark.asyncio
+async def test_windows_npm_install_timeout_preserves_debug_log(tmp_path, monkeypatch):
+    deployer = CodexDeployer(SimpleNamespace(config=CodexConfig(provider="chatgpt"), work_dir=tmp_path))
+    deployer._npm_path = "npm.cmd"
+    deployer._is_windows = True
+    logs_dir = tmp_path / "npm-logs"
+    debug_log = logs_dir / "test-debug-0.log"
+
+    def time_out(command, *, timeout, **_kwargs):
+        assert f"--logs-dir={logs_dir}" in command
+        debug_log.write_text("silly fetch manifest @openai/codex@0.171.0\n", encoding="utf-8")
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr("ale_run.agents.codex.deployer.subprocess.run", time_out)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        await deployer._npm_install_codex("0.171.0")
+
+    assert "fetch manifest" in debug_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("codex_path", [None, r"C:\Users\User\AppData\Roaming\npm\codex.cmd"])
-async def test_windows_npm_prefix_timeout_after_install(monkeypatch, codex_path):
-    deployer = CodexDeployer(SimpleNamespace(config=CodexConfig(provider="chatgpt")))
+async def test_windows_npm_prefix_timeout_after_install(tmp_path, monkeypatch, codex_path):
+    deployer = CodexDeployer(SimpleNamespace(config=CodexConfig(provider="chatgpt"), work_dir=tmp_path))
     deployer._npm_path = "npm.cmd"
     deployer._is_windows = True
     timeout = subprocess.TimeoutExpired(["npm.cmd", "prefix", "-g"], 60)
