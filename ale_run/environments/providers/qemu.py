@@ -57,6 +57,7 @@ class QemuSnapshotConfig:
     runner_image: str = _DEFAULT_RUNNER_IMAGE
     runner_pull_policy: RunnerPullPolicy = "missing"
     network: str | None = None
+    apparmor_profile: str | None = None
     image_revision: str | None = None
     vcpus: int = 0
     memory_gb: int = 0
@@ -269,6 +270,14 @@ def _build_snapshot_config(raw: dict[str, Any]) -> QemuSnapshotConfig:
     ):
         raise ValueError("qemu network must name a Docker bridge network")
 
+    apparmor_profile = raw.get("apparmor_profile")
+    if apparmor_profile is not None and (
+        not isinstance(apparmor_profile, str)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", apparmor_profile)
+        or apparmor_profile == "unconfined"
+    ):
+        raise ValueError("qemu apparmor_profile must name a confined AppArmor profile")
+
     tools_archive = raw.get("tools_archive")
     tools_sha256 = raw.get("tools_sha256")
     if bool(tools_archive) != bool(tools_sha256) or (
@@ -284,6 +293,7 @@ def _build_snapshot_config(raw: dict[str, Any]) -> QemuSnapshotConfig:
         runner_image=str(raw.get("runner_image") or _DEFAULT_RUNNER_IMAGE),
         runner_pull_policy=cast(RunnerPullPolicy, runner_pull_policy),
         network=network,
+        apparmor_profile=apparmor_profile,
         image_revision=image_revision,
         vcpus=vcpus,
         memory_gb=memory_gb,
@@ -643,6 +653,8 @@ class QemuProvider(Provider):
                 "runner_image": snapshot.runner_image,
                 "docker_network": snapshot.network or "bridge",
             }
+            if snapshot.apparmor_profile:
+                metadata["apparmor_profile"] = snapshot.apparmor_profile
             sandbox = SandboxHandle(
                 id=name,
                 endpoint=cua_url,
@@ -1424,6 +1436,8 @@ class QemuProvider(Provider):
             "--env",
             "VM_NET_IP=172.30.0.2",
         ]
+        if snapshot.apparmor_profile:
+            run_args.extend(["--security-opt", f"apparmor={snapshot.apparmor_profile}"])
         if snapshot.network:
             # 网络由宿主脚本整批管理；每题只加入，不负责删除共享网络。
             _, driver, _ = await _run_docker(

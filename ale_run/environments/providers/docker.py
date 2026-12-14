@@ -90,10 +90,14 @@ class DockerProviderConfig:
                 This is needed on hosts whose default AppArmor profile blocks
                 the CUA server's local socketpair; it is narrower than
                 ``privileged`` and does not grant nested-device access.
+    seccomp_unconfined, systempaths_unconfined  Explicit opt-ins for workbenches
+                whose inner bubblewrap isolation needs user namespaces and /proc.
     image_ref   Override the container ref to boot (default: the Image entry's
                 ``docker_image``). Lets one env config pin a specific tag, e.g.
                 a DinD-capable build, without editing the Image registry.
     image_revision  Optional expected SHA-256 image ID or repository digest.
+    entrypoint  Optional profile-specific startup script; otherwise use the
+                registered ALE image's default. Needed by audio workbenches.
     """
 
     image: str = "ale-kasm"
@@ -104,6 +108,8 @@ class DockerProviderConfig:
     gcs_sa_key: str = ""
     privileged: bool = False
     apparmor_unconfined: bool = False
+    seccomp_unconfined: bool = False
+    systempaths_unconfined: bool = False
     image_ref: str = ""
     network_mode: Literal["bridge", "host"] = "bridge"
     # Start the in-container nested dockerd (DinD) for custom development.
@@ -113,12 +119,14 @@ class DockerProviderConfig:
     # fuse-overlayfs I/O at high concurrency.
     enable_dind: bool = False
     image_revision: str | None = None
+    entrypoint: str = ""
     allow_swap: bool = True
     lxcfs_root: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.apparmor_unconfined, bool):
-            raise TypeError("docker apparmor_unconfined must be a boolean")
+        for option in ("apparmor_unconfined", "seccomp_unconfined", "systempaths_unconfined"):
+            if not isinstance(getattr(self, option), bool):
+                raise TypeError(f"docker {option} must be a boolean")
         if not isinstance(self.allow_swap, bool):
             raise TypeError("docker allow_swap must be a boolean")
         if self.network_mode not in {"bridge", "host"}:
@@ -147,10 +155,13 @@ def _build_provider_config(raw: dict[str, Any]) -> DockerProviderConfig:
         gcs_sa_key=gcs_sa,
         privileged=bool(raw.get("privileged") or False),
         apparmor_unconfined=raw.get("apparmor_unconfined", False),
+        seccomp_unconfined=raw.get("seccomp_unconfined", False),
+        systempaths_unconfined=raw.get("systempaths_unconfined", False),
         image_ref=str(raw.get("image_ref") or ""),
         network_mode=str(raw.get("network_mode") or "bridge").strip().lower(),
         enable_dind=bool(raw.get("enable_dind") or False),
         image_revision=image_revision,
+        entrypoint=str(raw.get("entrypoint") or ""),
         allow_swap=raw.get("allow_swap", True),
         lxcfs_root=str(raw.get("lxcfs_root") or ""),
     )
@@ -522,7 +533,7 @@ class DockerProvider(Provider):
             # DinD is gated off in the entrypoint unless this is set (default off).
             "-e", f"ALE_ENABLE_DIND={'1' if self._cfg.enable_dind else '0'}",
             # The image entrypoint starts X and CUA; --init only reaps processes.
-            "--entrypoint", image.docker_entrypoint,
+            "--entrypoint", self._cfg.entrypoint or image.docker_entrypoint,
         ]
         if self._cfg.network_mode == "host":
             run_args.extend(["--network", "host"])
@@ -537,6 +548,10 @@ class DockerProvider(Provider):
             run_args.append("--privileged")
         if self._cfg.apparmor_unconfined:
             run_args.extend(["--security-opt", "apparmor=unconfined"])
+        if self._cfg.seccomp_unconfined:
+            run_args.extend(["--security-opt", "seccomp=unconfined"])
+        if self._cfg.systempaths_unconfined:
+            run_args.extend(["--security-opt", "systempaths=unconfined"])
         # Resource sizing: translate the task-card GCE machine type
         # (spec.machine_type, e.g. "c4-standard-4") into container --cpus/--memory
         # so a Docker sandbox gets the same shape gcloud would give the task. A
