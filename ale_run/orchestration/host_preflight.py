@@ -184,7 +184,8 @@ def inspect_host(task_paths: Iterable[str]) -> dict:
 
     for task_path in sorted(set(task_paths)):
         try:
-            directory = (_ROOT / "tasks" / task_path).resolve()
+            # Validate the registered path; its symlink may point to a delivered package.
+            directory = Path(os.path.abspath(_ROOT / "tasks" / task_path))
             if not directory.is_relative_to(_ROOT / "tasks"):
                 raise ValueError("Task path must be inside tasks/")
             TaskLoader(str(directory))._load_module()

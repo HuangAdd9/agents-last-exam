@@ -1,0 +1,15 @@
+# MiniSWE 运行于宿主独立 Python；模型命令只进入 ALE 已创建的 Linux 容器。
+harness: mini_swe_agent
+executor: local
+model: openai/your-model
+config:
+  base_url: ${env:OPENAI_BASE_URL}
+  api_key: ${env:OPENAI_API_KEY}
+  # 原生 bash 工具调用；纯文本动作格式可改成 litellm_textbased。
+  model_class: litellm
+  max_turns: -1
+  command_timeout_s: 120
+  cwd: /
+  # 留空时用 uv 在宿主 ~/.cache/ale/mini-swe-agent/2.4.6 准备独立环境。
+  host_python: null
+  model_kwargs: {}

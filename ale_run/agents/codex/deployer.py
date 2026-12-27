@@ -215,7 +215,7 @@ class CodexDeployer(BaseAgentDeployer):
         proc = await asyncio.to_thread(
             subprocess.run,
             [npm, "install", "-g", "--force", f"--logs-dir={logs_dir}", "--logs-max=10", "--timing", pkg],
-            capture_output=True, text=True, timeout=300, env=env,
+            capture_output=True, text=True, timeout=900, env=env,
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -425,6 +425,8 @@ class CodexDeployer(BaseAgentDeployer):
             f'env = {{ CUA_SERVER_URL = "{cua_url}", '
             f'CUA_COORDINATE_SPACE = "{coordinate_space}" }}\n'
         )
+        if cfg.require_cua_mcp:
+            config_toml += "required = true\nstartup_timeout_sec = 60\n"
 
         # OpenRouter provider block
         if is_openrouter:

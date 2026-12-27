@@ -1,0 +1,15 @@
+[project]
+name = "ale-mini-swe-agent"
+version = "0.1.0"
+description = "Host-side MiniSWE adapter; its dependencies live in a separate runtime."
+requires-python = ">=3.12,<3.14"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = []
+sources = {}
+bypass-selection = true

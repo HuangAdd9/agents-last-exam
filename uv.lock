@@ -18,6 +18,7 @@ members = [
     "ale-claude-code",
     "ale-codex",
     "ale-cursor-cli",
+    "ale-deepseek-harness",
     "ale-droid",
     "ale-dummy",
     "ale-forgecode",
@@ -26,12 +27,14 @@ members = [
     "ale-grok-cli",
     "ale-hermes",
     "ale-kimi-code",
+    "ale-mini-swe-agent",
     "ale-muse-code",
     "ale-octavus-cli",
     "ale-openclaw-cli",
     "ale-openhands-cli",
     "ale-pi-cli",
     "ale-qwen-code",
+    "ale-scripted-demo",
     "ale-task-eval-deps",
     "ale-terminus2",
     "ale-zcode",
@@ -234,6 +237,11 @@ version = "0.1.0"
 source = { editable = "ale_run/agents/cursor_cli" }
 
 [[package]]
+name = "ale-deepseek-harness"
+version = "0.1.0"
+source = { editable = "ale_run/agents/deepseek_harness" }
+
+[[package]]
 name = "ale-droid"
 version = "0.1.0"
 source = { editable = "ale_run/agents/droid" }
@@ -286,6 +294,11 @@ version = "0.1.0"
 source = { editable = "ale_run/agents/kimi_code" }
 
 [[package]]
+name = "ale-mini-swe-agent"
+version = "0.1.0"
+source = { editable = "ale_run/agents/mini_swe_agent" }
+
+[[package]]
 name = "ale-muse-code"
 version = "0.1.0"
 source = { editable = "ale_run/agents/muse_code" }
@@ -314,6 +327,11 @@ source = { editable = "ale_run/agents/pi_cli" }
 name = "ale-qwen-code"
 version = "0.1.0"
 source = { editable = "ale_run/agents/qwen_code" }
+
+[[package]]
+name = "ale-scripted-demo"
+version = "0.1.0"
+source = { editable = "ale_run/agents/scripted_demo" }
 
 [[package]]
 name = "ale-task-eval-deps"

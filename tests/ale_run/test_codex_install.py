@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tomllib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +11,29 @@ import pytest
 from ale_run.agents import _bootstrap
 from ale_run.agents.codex.config import CodexConfig
 from ale_run.agents.codex.deployer import CodexDeployer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [True, False])
+async def test_cua_startup_is_required_only_when_requested(tmp_path, monkeypatch, required):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = CodexConfig(provider="chatgpt", **({"require_cua_mcp": True} if required else {}))
+    executor = SimpleNamespace(
+        config=config, work_dir=str(tmp_path / "episode"),
+        sandbox=SimpleNamespace(is_linux=False, node=r"C:\node.exe", mcp_server_dir=r"C:\cua"),
+        cua_bridge_url=lambda: "http://localhost:5000",
+    )
+    deployer = CodexDeployer(executor)
+    await deployer._write_codex_config(config)
+    path = tmp_path / ".ale" / "codex-account" / "episode" / "config.toml"
+    bridge = tomllib.loads(path.read_text(encoding="utf-8"))["mcp_servers"]["cua"]
+    assert bridge["command"] == "C:/node.exe"
+    if required:
+        assert bridge["required"] is True
+        assert bridge["startup_timeout_sec"] == 60
+    else:
+        assert "required" not in bridge
+        assert "startup_timeout_sec" not in bridge
 
 
 @pytest.mark.asyncio
@@ -91,7 +115,7 @@ async def test_npm_install_uses_configured_proxy_only_for_install(tmp_path, monk
         "npm.cmd", "install", "-g", "--force", f"--logs-dir={logs_dir}",
         "--logs-max=10", "--timing", "@openai/codex@0.171.0",
     ]
-    assert install.kwargs["timeout"] == 300
+    assert install.kwargs["timeout"] == 900
     env = install.kwargs["env"]
     if proxy_url is None:
         assert env is None

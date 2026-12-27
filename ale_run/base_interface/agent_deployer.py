@@ -162,3 +162,11 @@ class BaseAgentDeployer(abc.ABC):
         """CLI / SDK version string surfaced in run.json + trajectory.agent.version.
         Override if the agent has a meaningful version pin."""
         return None
+
+    @classmethod
+    async def stop_external(cls, executor: BaseExecutor) -> None:
+        """Confirm sandbox-side work has stopped after a host worker exits.
+
+        Host harnesses that spawn remote processes override this barrier.
+        Failure prevents the lifecycle from exposing evaluator references.
+        """

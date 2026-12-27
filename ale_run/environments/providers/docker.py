@@ -70,6 +70,8 @@ class DockerProviderConfig:
     memory      Memory limit per container (e.g. "8g"). "" (default) = derive from
                 the task's GCE machine type, same as ``cpus``. A non-empty value
                 overrides (a host-protection cap).
+    exclusive_cpus  Reserve disjoint CPU sets by default. False keeps the CPU
+                quota while allowing scheduling on CPUs shared with other jobs.
     allow_swap  When false, set --memory-swap equal to --memory to disable swap.
     lxcfs_root  Optional host LXCFS mount point (e.g. /var/lib/lxcfs). Bind its
                 resource views read-only into /proc and the CPU online file.
@@ -94,16 +96,20 @@ class DockerProviderConfig:
                 ``docker_image``). Lets one env config pin a specific tag, e.g.
                 a DinD-capable build, without editing the Image registry.
     image_revision  Optional expected SHA-256 image ID or repository digest.
+    entrypoint  Optional workbench startup script overriding the image registry.
     """
 
     image: str = "ale-kasm"
     shm_size: str = "512m"
     cpus: float = 0
+    exclusive_cpus: bool = True
     memory: str = ""
     resolution: tuple[int, int] | None = None
     gcs_sa_key: str = ""
     privileged: bool = False
     apparmor_unconfined: bool = False
+    seccomp_unconfined: bool = False
+    systempaths_unconfined: bool = False
     image_ref: str = ""
     network_mode: Literal["bridge", "host"] = "bridge"
     # Start the in-container nested dockerd (DinD) for custom development.
@@ -113,12 +119,15 @@ class DockerProviderConfig:
     # fuse-overlayfs I/O at high concurrency.
     enable_dind: bool = False
     image_revision: str | None = None
+    entrypoint: str = ""
     allow_swap: bool = True
     lxcfs_root: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.apparmor_unconfined, bool):
-            raise TypeError("docker apparmor_unconfined must be a boolean")
+        for option in ("apparmor_unconfined", "seccomp_unconfined", "systempaths_unconfined",
+                       "exclusive_cpus"):
+            if not isinstance(getattr(self, option), bool):
+                raise TypeError(f"docker {option} must be a boolean")
         if not isinstance(self.allow_swap, bool):
             raise TypeError("docker allow_swap must be a boolean")
         if self.network_mode not in {"bridge", "host"}:
@@ -140,6 +149,7 @@ def _build_provider_config(raw: dict[str, Any]) -> DockerProviderConfig:
         image=str(raw.get("image") or "ale-kasm"),
         shm_size=str(raw.get("shm_size") or "512m"),
         cpus=float(raw.get("cpus") or 0),
+        exclusive_cpus=raw.get("exclusive_cpus", True),
         memory=str(raw.get("memory") or ""),
         resolution=_parse_resolution(
             raw.get("resolution"), str(raw.get("image") or "ale-kasm")
@@ -147,10 +157,13 @@ def _build_provider_config(raw: dict[str, Any]) -> DockerProviderConfig:
         gcs_sa_key=gcs_sa,
         privileged=bool(raw.get("privileged") or False),
         apparmor_unconfined=raw.get("apparmor_unconfined", False),
+        seccomp_unconfined=raw.get("seccomp_unconfined", False),
+        systempaths_unconfined=raw.get("systempaths_unconfined", False),
         image_ref=str(raw.get("image_ref") or ""),
         network_mode=str(raw.get("network_mode") or "bridge").strip().lower(),
         enable_dind=bool(raw.get("enable_dind") or False),
         image_revision=image_revision,
+        entrypoint=str(raw.get("entrypoint") or ""),
         allow_swap=raw.get("allow_swap", True),
         lxcfs_root=str(raw.get("lxcfs_root") or ""),
     )
@@ -225,7 +238,10 @@ async def _run_docker(*args: str) -> tuple[int, str, str]:
 
 
 @asynccontextmanager
-async def _cpu_allocation_lock():
+async def _cpu_allocation_lock(*, enabled: bool = True):
+    if not enabled:
+        yield
+        return
     # Same-user runners share a lock; Docker is the reservation ledger, including
     # containers kept alive after a runner exits. Never unlink the lock file.
     with _CPUSET_LOCK_PATH.open("a") as lock:
@@ -269,8 +285,10 @@ async def _occupied_cpus() -> set[int] | None:
     return occupied
 
 
-async def _start_container(name: str, run_args: list[str], cpus: float) -> tuple[str, str]:
-    """Reserve disjoint logical CPUs on the local Docker host and start a container."""
+async def _start_container(
+    name: str, run_args: list[str], cpus: float, *, exclusive_cpus: bool = True,
+) -> tuple[str, str]:
+    """Start a quota-limited container, optionally reserving disjoint logical CPUs."""
     if not math.isfinite(cpus) or cpus <= 0:
         raise ValueError(f"Docker CPU allocation requires a positive finite quota, got {cpus}")
     allowed = set(os.sched_getaffinity(0))
@@ -279,14 +297,15 @@ async def _start_container(name: str, run_args: list[str], cpus: float) -> tuple
         raise ValueError(f"Container {name} needs {count} CPUs; only {len(allowed)} are allowed")
     waiting = False
     while True:
-        async with _cpu_allocation_lock():
-            occupied = await _occupied_cpus()
+        async with _cpu_allocation_lock(enabled=exclusive_cpus):
+            occupied = await _occupied_cpus() if exclusive_cpus else set()
             if occupied is not None:
                 free = sorted(allowed - occupied)
                 if len(free) >= count:
-                    cpu_set = ",".join(str(cpu) for cpu in free[:count])
-                    args = [run_args[0], "--cpuset-cpus", cpu_set, *run_args[1:]]
-                    logger.info("Container %s assigned cpuset=%s quota=%s", name, cpu_set, cpus)
+                    cpu_set = ",".join(str(cpu) for cpu in free[:count]) if exclusive_cpus else ""
+                    args = [run_args[0], *(["--cpuset-cpus", cpu_set] if cpu_set else []),
+                            *run_args[1:]]
+                    logger.info("Container %s assigned cpuset=%s quota=%s", name, cpu_set or "shared", cpus)
                     start = asyncio.create_task(_run_docker(*args))
                     try:
                         rc, stdout, stderr = await asyncio.shield(start)
@@ -361,7 +380,8 @@ async def _ensure_task_numpy(container_name: str, container_ref: str) -> None:
     # installing a Python 3.12 wheel into the generic CUA path can shadow its
     # pinned NumPy ABI and break the evaluator.  Its task-specific evaluator
     # is responsible for its own dependency set.
-    if container_ref.startswith("ale/base-life-scib-atlas-integration:"):
+    image_name = container_ref.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
+    if image_name in {"base-life-scib-atlas-integration", "ale-gen-base-life-scib-atlas-integration"}:
         return
     if not container_ref.startswith(("ale/base-", "ghcr.io/")):
         return
@@ -522,7 +542,7 @@ class DockerProvider(Provider):
             # DinD is gated off in the entrypoint unless this is set (default off).
             "-e", f"ALE_ENABLE_DIND={'1' if self._cfg.enable_dind else '0'}",
             # The image entrypoint starts X and CUA; --init only reaps processes.
-            "--entrypoint", image.docker_entrypoint,
+            "--entrypoint", self._cfg.entrypoint or image.docker_entrypoint,
         ]
         if self._cfg.network_mode == "host":
             run_args.extend(["--network", "host"])
@@ -537,6 +557,10 @@ class DockerProvider(Provider):
             run_args.append("--privileged")
         if self._cfg.apparmor_unconfined:
             run_args.extend(["--security-opt", "apparmor=unconfined"])
+        if self._cfg.seccomp_unconfined:
+            run_args.extend(["--security-opt", "seccomp=unconfined"])
+        if self._cfg.systempaths_unconfined:
+            run_args.extend(["--security-opt", "systempaths=unconfined"])
         # Resource sizing: translate the task-card GCE machine type
         # (spec.machine_type, e.g. "c4-standard-4") into container --cpus/--memory
         # so a Docker sandbox gets the same shape gcloud would give the task. A
@@ -574,7 +598,9 @@ class DockerProvider(Provider):
         run_args.append("--wait")
 
         logger.info("Creating Docker container %s from %s", name, container_ref)
-        stdout, cpu_set = await _start_container(name, run_args, cpus)
+        stdout, cpu_set = await _start_container(
+            name, run_args, cpus, exclusive_cpus=self._cfg.exclusive_cpus,
+        )
         logger.info("Container %s started (id=%s)", name, stdout[:12])
 
         try:

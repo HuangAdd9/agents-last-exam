@@ -53,17 +53,38 @@ def _expected_version(npm_spec: str | None) -> str | None:
 
 def _command_version(path: str, timeout: int = 60) -> str | None:
     try:
+        if os.name == "nt" and path and Path(path).suffix.lower() in {".cmd", ".bat"}:
+            command = ["cmd.exe", "/d", "/s", "/c", f'"{path}" --version']
+        else:
+            command = [path, "--version"]
         result = subprocess.run(
-            [path, "--version"],
+            command,
             capture_output=True,
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    match = _VERSION_RE.search((result.stdout or "") + (result.stderr or ""))
-    return match.group(1) if result.returncode == 0 and match else None
+        result = None
+    match = _VERSION_RE.search((result.stdout or "") + (result.stderr or "")) if result else None
+    if result and result.returncode == 0 and match:
+        return match.group(1)
+    if os.name == "nt" and path and os.path.splitext(path)[1].lower() in {".cmd", ".bat"}:
+        prefix = os.path.dirname(path)
+        candidates = [
+            os.path.join(prefix, "node_modules", "@moonshot-ai", "kimi-code", "package.json"),
+            os.path.join(os.environ.get("APPDATA", ""), "npm", "node_modules", "@moonshot-ai", "kimi-code", "package.json"),
+        ]
+        for package_json in candidates:
+            try:
+                with open(package_json, encoding="utf-8") as package_file:
+                    data = json.load(package_file)
+                version = data.get("version")
+                if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+                    return version
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+    return None
 
 
 def _node_version(path: str) -> tuple[int, int, int] | None:

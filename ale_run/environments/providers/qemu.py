@@ -427,6 +427,7 @@ async def _wait_cua_or_container_exit(
     os_type: str,
     timeout: float,
     poll_interval: float,
+    probe_history: list[dict[str, Any]] | None = None,
 ) -> bool:
     from .gcloud import wait_cua_ready
 
@@ -436,16 +437,17 @@ async def _wait_cua_or_container_exit(
             os_type,
             timeout=timeout,
             poll_interval=poll_interval,
+            **({"probe_history": probe_history} if probe_history is not None else {}),
         )
     )
     exit_task = asyncio.create_task(_wait_for_container_exit(container_name))
-    done, pending = await asyncio.wait(
-        {ready_task, exit_task},
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
+    tasks = {ready_task, exit_task}
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     if exit_task in done:
         exit_code = exit_task.result()
@@ -598,25 +600,59 @@ class QemuProvider(Provider):
             )
             cua_url = f"http://{client_host}:{cua_port}"
 
-            ready = await _wait_cua_or_container_exit(
-                container_name=name,
-                cua_url=cua_url,
-                os_type=image.os,
-                timeout=snapshot.ready_timeout_s,
-                poll_interval=snapshot.readiness_poll_interval_s,
-            )
-            if not ready:
-                _, logs, log_error = await _run_docker(
-                    "logs",
-                    "--tail",
-                    "80",
-                    name,
-                    check=False,
+            from .. import qemu_control
+
+            timeout = snapshot.ready_timeout_s
+            probes: list[dict[str, Any]] = []
+            capture = None
+            diagnostic_note = ""
+            if spec.diagnostics_dir is not None and image.os == "windows":
+                capture = asyncio.create_task(
+                    qemu_control.capture_boot_screen(name, max(timeout - 30, timeout / 2))
                 )
-                detail = logs or log_error or "no container logs"
+            try:
+                ready = await _wait_cua_or_container_exit(
+                    container_name=name,
+                    cua_url=cua_url,
+                    os_type=image.os,
+                    timeout=timeout,
+                    poll_interval=snapshot.readiness_poll_interval_s,
+                    probe_history=probes if capture else None,
+                )
+                if not ready and capture is not None and spec.diagnostics_dir is not None:
+                    startup = {
+                        "container": name,
+                        "snapshot": spec.snapshot,
+                        "timeout_s": timeout,
+                        "cua_url": cua_url,
+                        "novnc_port": novnc_port,
+                        "guest_port": cua_internal_port,
+                        "vcpus": vcpus,
+                        "memory_gb": memory_gb,
+                        "timed_out_at": time.time(),
+                    }
+                    try:
+                        async with asyncio.timeout(25):
+                            await qemu_control.save_boot_timeout(
+                                name, storage_dir, spec.diagnostics_dir, startup, probes, capture,
+                            )
+                        diagnostic_note = f"diagnostics: {spec.diagnostics_dir}; "
+                        logger.warning("CUA startup diagnostics saved in %s", spec.diagnostics_dir)
+                    except Exception:
+                        logger.exception("Could not save startup diagnostics for %s", name)
+            finally:
+                if capture is not None:
+                    capture.cancel()
+                    await asyncio.gather(capture, return_exceptions=True)
+            if not ready:
+                try:
+                    tail = await qemu_control.docker_query("logs", "--tail", "80", name)
+                    detail = tail.get("stdout") or tail.get("stderr") or "no container logs"
+                except (OSError, ValueError, RuntimeError) as exc:
+                    detail = f"logs unavailable: {exc}"
                 raise RuntimeError(
                     f"CUA server at {cua_url} did not become ready; "
-                    f"container logs:\n{detail[-4000:]}"
+                    f"{diagnostic_note}container logs:\n{detail[-4000:]}"
                 )
 
             _, runner_image_id, _ = await _run_docker("inspect", "--format", "{{.Image}}", name)

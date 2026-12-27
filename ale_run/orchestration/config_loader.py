@@ -581,6 +581,8 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
             # privileged.
             snapshot_keys = {
                 "image_ref", "image_revision", "privileged", "enable_dind",
+                "entrypoint", "apparmor_unconfined", "seccomp_unconfined",
+                "systempaths_unconfined",
             }
             common = {k: v for k, v in this.items()
                       if k not in {"image", *snapshot_keys}}

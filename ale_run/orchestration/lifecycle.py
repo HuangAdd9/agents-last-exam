@@ -247,7 +247,10 @@ async def run_one_unit(
             task_revision_value = await asyncio.to_thread(task_revision, task_path)
             writer.emit_event("task_revision", revision=task_revision_value)
             task_meta = TaskLoader(str(task_path)).load(unit.variant_index)
-            env_spec = _build_env_spec(task_meta, unit=unit)
+            env_spec = replace(
+                _build_env_spec(task_meta, unit=unit),
+                diagnostics_dir=writer.run_dir / "diagnostics",
+            )
             timeout_s = int(wall_time_s or task_meta.get("timeout_s") or _DEFAULT_TIMEOUT_S)
 
             # Resolve the provider for THIS task's snapshot (per-snapshot

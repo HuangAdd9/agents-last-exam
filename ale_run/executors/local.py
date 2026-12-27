@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -41,16 +42,20 @@ class LocalExecutor(BaseExecutor):
     _run_token: str = field(default_factory=lambda: uuid.uuid4().hex, init=False)
     _supervisor: subprocess.Popen | None = field(default=None, init=False, repr=False)
     _stop_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    _external_stop: Callable[[BaseExecutor], Awaitable[None]] | None = field(
+        default=None, init=False, repr=False,
+    )
 
     async def run_deployer(
         self,
         *,
-        deployer_cls: type["BaseAgentDeployer"],
+        deployer_cls: type[BaseAgentDeployer],
         prompt: str,
         timeout_s: float,
-    ) -> "AgentRunResult":
+    ) -> AgentRunResult:
         from ..base_interface import AgentRunResult
 
+        self._external_stop = getattr(deployer_cls, "stop_external", None)
         work_dir = Path(self.work_dir).resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
         config_kwargs, secrets = config_to_kwargs_and_secrets(self.config)
@@ -80,7 +85,7 @@ class LocalExecutor(BaseExecutor):
         started = time.monotonic()
         try:
             with (work_dir / "_entry.log").open("wb") as log:
-                self._supervisor = subprocess.Popen(
+                self._supervisor = subprocess.Popen(  # noqa: ASYNC220 - exit is polled asynchronously.
                     [sys.executable, "-m", "ale_run.executors._sandbox_entry", str(spec_path)],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=process_env,
                     start_new_session=os.name != "nt",
@@ -122,7 +127,7 @@ class LocalExecutor(BaseExecutor):
                 await asyncio.shield(self._stop_task)
             except asyncio.CancelledError:
                 cancelled = True
-            except Exception:
+            except Exception:  # noqa: BLE001 - result() below reports the cleanup error.
                 break
         try:
             self._stop_task.result()
@@ -145,6 +150,8 @@ class LocalExecutor(BaseExecutor):
                     raise RuntimeError(f"local process cleanup failed: {report.get('error')}")
                 while self._supervisor.poll() is None:
                     await asyncio.sleep(0.02)
+                if self._external_stop is not None:
+                    await self._external_stop(self)
                 return
             if exited:
                 raise RuntimeError("local supervisor exited without termination confirmation")

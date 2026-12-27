@@ -648,6 +648,8 @@ async def wait_cua_ready(
     os_type: str,
     timeout: float = 600,
     poll_interval: float = 10,
+    *,
+    probe_history: list[dict[str, Any]] | None = None,
 ) -> bool:
     cmd = "echo ok" if os_type == "linux" else "cmd /c echo ok"
     payload = {"command": "run_command", "params": {"command": cmd}}
@@ -655,7 +657,16 @@ async def wait_cua_ready(
     last_err = ""
     successes = 0
     while time.monotonic() < deadline:
+        started = time.monotonic()
         ok, err = await asyncio.to_thread(_probe_cua, cua_url, payload)
+        if probe_history is not None:
+            probe_history.append({
+                "observed_at": time.time(),
+                "duration_s": round(time.monotonic() - started, 3),
+                "ok": ok,
+                "error": err[:500],
+            })
+            del probe_history[:-256]
         if ok:
             successes += 1
             if successes >= _CUA_READY_STABLE_SUCCESSES:

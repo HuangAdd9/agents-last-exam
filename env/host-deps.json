@@ -38,6 +38,9 @@
     "cua-computer": [
       "computer"
     ],
+    "formulas": [
+      "formulas"
+    ],
     "google-api-core": [
       "google.api_core"
     ],

@@ -490,6 +490,7 @@ async def test_lifecycle_diagnoses_before_release_preserving_primary_error(
     events = []
     sandbox = SimpleNamespace(metadata={"provider": "qemu"}, id="vm")
     env = SimpleNamespace(
+        _sandbox=sandbox,
         sandbox=sandbox,
         current_phase="task_setup",
         reset_async=AsyncMock(),

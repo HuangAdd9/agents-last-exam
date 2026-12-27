@@ -172,6 +172,8 @@ class SandboxSpec:
     network: NetworkPolicy = field(default_factory=NetworkPolicy)
     """Per-task egress policy from task_card ``vm.network``. Defaults to
     ``open`` (no restriction). Enforced by the Provider at ``acquire`` time."""
+    diagnostics_dir: Path | None = None
+    """Host-only destination for acquisition failures before a handle exists."""
 
 
 # ============================================================================

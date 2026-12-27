@@ -118,6 +118,9 @@ class CodexConfig:
     coordinate_space: str | None = None
     """CUA pointer space: infer normalized for Gemini, pixels otherwise."""
 
+    require_cua_mcp: bool = False
+    """Wait for the desktop tools before the first model request."""
+
     cli_version: str = _DEFAULT_CODEX_VERSION
     codex_version: str | None = None
 

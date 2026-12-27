@@ -98,6 +98,29 @@ def test_successful_task_imports_are_deduplicated(dependency_fixture):
     assert report["tasks"] == ["example/working"]
 
 
+def test_registered_external_package_symlink_is_imported(dependency_fixture, tmp_path):
+    package = tmp_path / "generated/task"
+    package.mkdir(parents=True)
+    (package / "main.py").write_text("value = 1\n")
+    registered = dependency_fixture / "tasks/example/external"
+    registered.parent.mkdir(parents=True)
+    registered.symlink_to(package, target_is_directory=True)
+    report = host_preflight.inspect_host(["example/external"])
+    assert report["ok"], report["errors"]
+    assert report["tasks"] == ["example/external"]
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_task_paths_outside_registration_root_are_rejected(dependency_fixture, absolute):
+    package = dependency_fixture / "external"
+    package.mkdir()
+    (package / "main.py").write_text("raise AssertionError('must not be imported')\n")
+    selection = str(package) if absolute else "../external"
+    report = host_preflight.inspect_host([selection])
+    assert not report["ok"]
+    assert any("Task path must be inside tasks/" in error for error in report["errors"])
+
+
 @pytest.mark.parametrize(
     "failure",
     [

@@ -21,10 +21,12 @@ def engine(monkeypatch, tmp_path):
         if args[0] == "ps":
             return 0, "\n".join(containers), ""
         if args[0] == "inspect":
+            if any(name not in containers for name in args[3:]):
+                return 1, "", "No such object: removed concurrently"
             return 0, "\n".join(json.dumps(containers[name]) for name in args[3:]), ""
         if args[0] == "run":
             name = args[args.index("--name") + 1]
-            containers[name] = args[args.index("--cpuset-cpus") + 1]
+            containers[name] = args[args.index("--cpuset-cpus") + 1] if "--cpuset-cpus" in args else ""
             return 0, name, ""
         if args[0] in {"rm", "stop"}:
             containers.pop(args[-1], None)
@@ -88,6 +90,28 @@ async def test_simultaneous_starts_are_disjoint_and_wait_for_release(engine):
         if not waiter.done():
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def test_shared_cpu_mode_keeps_quotas_when_all_cpu_sets_are_reserved(engine, monkeypatch):
+    containers, commands = engine
+    containers["existing"] = "1,3,5,7"
+    scan = AsyncMock(side_effect=AssertionError("Shared mode must not reserve another CPU set"))
+    monkeypatch.setattr(docker, "_occupied_cpus", scan)
+    arguments = ["run", "-d", "--name", "shared", "--cpus", "2", "--memory", "8g", "image"]
+
+    result = await docker._start_container("shared", arguments, 2, exclusive_cpus=False)
+
+    assert result == ("shared", "")
+    assert containers["existing"] == "1,3,5,7"
+    scan.assert_not_awaited()
+    assert next(args for args in commands if args[0] == "run") == tuple(arguments)
+
+
+def test_exclusive_cpu_config_is_explicit_and_boolean():
+    assert docker._build_provider_config({}).exclusive_cpus is True
+    assert docker._build_provider_config({"exclusive_cpus": False}).exclusive_cpus is False
+    with pytest.raises(TypeError, match="exclusive_cpus must be a boolean"):
+        docker._build_provider_config({"exclusive_cpus": "false"})
 
 
 @pytest.mark.parametrize("mode,released", [("keep", False), ("stop", True), ("delete", True)])
@@ -201,7 +225,8 @@ async def test_rescan_after_concurrent_container_removal(engine, monkeypatch):
     assert cpu_set == "1,3,5,7"
 
 
-async def test_other_runner_process_holds_allocation_lock(engine, monkeypatch):
+@pytest.mark.parametrize("exclusive", [True, False])
+async def test_other_runner_process_holds_allocation_lock(engine, monkeypatch, exclusive):
     scan = AsyncMock(return_value=set())
     monkeypatch.setattr(docker, "_occupied_cpus", scan)
     process = await asyncio.create_subprocess_exec(
@@ -218,10 +243,14 @@ async def test_other_runner_process_holds_allocation_lock(engine, monkeypatch):
     try:
         assert await asyncio.wait_for(process.stdout.readline(), 2) == b"locked\n"
         start = asyncio.create_task(docker._start_container(
-            "new", ["run", "--name", "new", "image"], 2,
+            "new", ["run", "--name", "new", "image"], 2, exclusive_cpus=exclusive,
         ))
         await asyncio.sleep(0.02)
         scan.assert_not_awaited()
+        if not exclusive:
+            assert await asyncio.wait_for(start, 2) == ("new", "")
+            scan.assert_not_awaited()
+            return
         assert not start.done()
         process.stdin.write(b"x")
         await process.stdin.drain()

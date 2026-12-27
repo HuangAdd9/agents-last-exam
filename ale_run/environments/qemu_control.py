@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 _LIMIT = 128 * 1024
@@ -43,8 +45,10 @@ async def docker_query(*args: str, timeout: float = 5) -> dict[str, Any]:
         await proc.wait()
 
 
-async def query_qmp(container: str, *, timeout: float = 5) -> dict[str, Any]:
-    """Query QMP inside the runner network namespace; never send VM mutations."""
+async def query_qmp(
+    container: str, *, timeout: float = 5, screenshot: bool = False,
+) -> dict[str, Any]:
+    """Inspect QEMU or save the display seen by noVNC without guest interaction."""
     proc = await asyncio.create_subprocess_exec(
         "docker",
         "exec",
@@ -66,8 +70,12 @@ async def query_qmp(container: str, *, timeout: float = 5) -> dict[str, Any]:
             if not isinstance(greeting, dict) or "QMP" not in greeting:
                 raise ValueError("missing QMP greeting")
             result = {}
-            for command in ("qmp_capabilities", "query-status", "query-kvm"):
-                proc.stdin.write((json.dumps({"execute": command, "id": command}) + "\n").encode())
+            commands = ("screendump",) if screenshot else ("query-status", "query-kvm")
+            for command in ("qmp_capabilities", *commands):
+                request: dict[str, Any] = {"execute": command, "id": command}
+                if command == "screendump":
+                    request["arguments"] = {"filename": "/storage/ale-startup.png", "format": "png"}
+                proc.stdin.write((json.dumps(request) + "\n").encode())
                 await proc.stdin.drain()
                 for _ in range(64):
                     response = json.loads(await proc.stdout.readline())
@@ -79,12 +87,80 @@ async def query_qmp(container: str, *, timeout: float = 5) -> dict[str, Any]:
                     break
                 else:
                     raise ValueError("too many unmatched QMP messages")
+            if screenshot:
+                return {"captured_at": time.time()}
             return {"status": result["query-status"], "kvm": result["query-kvm"]}
     finally:
         proc.stdin.close()
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
+
+
+async def capture_boot_screen(container: str, delay: float) -> dict[str, Any]:
+    """Keep the image in the disposable slot until a readiness timeout is confirmed."""
+    await asyncio.sleep(delay)
+    return await query_qmp(container, screenshot=True)
+
+
+def _host_pressure() -> dict[str, str]:
+    """Linux pressure averages cover the last 10, 60 and 300 seconds."""
+    pressure = {}
+    for resource in ("cpu", "memory", "io"):
+        try:
+            pressure[resource] = Path("/proc/pressure", resource).read_text().strip()
+        except OSError:
+            continue
+    return pressure
+
+
+async def save_boot_timeout(
+    container: str,
+    storage: Path,
+    destination: Path,
+    startup: dict[str, Any],
+    probes: list[dict[str, Any]],
+    capture: asyncio.Task[dict[str, Any]],
+) -> None:
+    """Preserve the startup evidence before the provider removes its slot."""
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        screen = await asyncio.wait_for(capture, timeout=6)
+    except Exception as exc:  # noqa: BLE001 - capture must never suppress the probe log
+        screen = {"error": f"{type(exc).__name__}: {exc}"}
+    startup["screen"] = screen
+    startup["probe_history"] = probes
+    startup["load_average"] = os.getloadavg()
+    startup["host_pressure"] = _host_pressure()
+    if "error" not in screen:
+        try:
+            source = storage / "ale-startup.png"
+            if source.is_symlink() or not source.is_file() or source.stat().st_size > 16 * 1024**2:
+                raise ValueError("missing or oversized QEMU screenshot")
+            data = source.read_bytes()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("invalid QEMU screenshot")
+            (destination / "novnc.png").write_bytes(data)
+            screen["file"] = "novnc.png"
+        except (OSError, ValueError) as exc:
+            screen["error"] = str(exc)
+    path = destination / "startup.json"
+    path.write_text(json.dumps(startup, indent=2) + "\n")
+    sandbox = SimpleNamespace(id=container, metadata={"health_probe_history": probes})
+    results = await asyncio.gather(
+        collect_diagnostics(sandbox, destination),
+        docker_query("stats", "--no-stream", "--format", "{{json .}}", container),
+        docker_query(
+            "exec", container, "curl", "--noproxy", "*", "-sS", "--max-time", "3",
+            "-o", "/dev/null", "-w", "%{http_code}", f"http://172.30.0.2:{startup['guest_port']}/status",
+        ),
+        return_exceptions=True,
+    )
+    for key, value in zip(("qemu", "container_stats", "guest_status_from_runner"), results):
+        startup[key] = {"error": str(value)} if isinstance(value, BaseException) else value
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(startup, indent=2) + "\n")
+    temp.replace(path)
 
 
 async def inspect_health(sandbox) -> dict[str, Any]:
