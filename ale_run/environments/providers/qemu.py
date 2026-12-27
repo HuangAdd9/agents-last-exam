@@ -757,6 +757,18 @@ class QemuProvider(Provider):
         if slot_root:
             await asyncio.to_thread(_remove_slot_root, Path(slot_root))
 
+    async def inspect_health(self, sandbox: SandboxHandle) -> dict[str, Any]:
+        from ..qemu_control import inspect_health
+
+        return await inspect_health(sandbox)
+
+    async def collect_diagnostics(
+        self, sandbox: SandboxHandle, destination: Path,
+    ) -> dict[str, Any]:
+        from ..qemu_control import collect_diagnostics
+
+        return await collect_diagnostics(sandbox, destination)
+
     def open_session(self, sandbox: SandboxHandle) -> Any:
         from cua_bench.computers.remote import RemoteDesktopSession
         from .gcloud import _init_computer_skip_wait

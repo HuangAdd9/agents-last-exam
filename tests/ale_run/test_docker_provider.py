@@ -9,9 +9,15 @@ from ale_run.environments import images
 from ale_run.environments.providers import docker
 from ale_run.orchestration.config_loader import _build_per_snapshot_env
 
-
 _IMAGE_ID = "sha256:" + "1" * 64
 _REPO_DIGEST = "sha256:" + "2" * 64
+
+
+@pytest.fixture(autouse=True)
+def cpu_scheduler(monkeypatch, tmp_path):
+    monkeypatch.setattr(docker, "_CPUSET_LOCK_PATH", tmp_path / "cpuset.lock")
+    monkeypatch.setattr(docker.os, "sched_getaffinity", lambda _: set(range(32)))
+    monkeypatch.setattr(docker, "_occupied_cpus", AsyncMock(return_value=set()))
 
 
 @pytest.mark.asyncio
@@ -63,6 +69,7 @@ async def test_acquire_uses_one_loopback_address_family(monkeypatch, image_name,
     published = [arguments[index + 1] for index, value in enumerate(arguments) if value == "-p"]
     assert published == [f"127.0.0.1:0:{image.cua_server_port}", "127.0.0.1:0:6901"]
     assert arguments[arguments.index("--cpus") + 1] == "4.0"
+    assert arguments[arguments.index("--cpuset-cpus") + 1] == "0,1,2,3"
     assert arguments[arguments.index("--memory") + 1] == "15g"
 
 

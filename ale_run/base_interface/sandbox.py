@@ -250,6 +250,16 @@ class Provider(abc.ABC):
     async def cancel_external(self, sandbox: SandboxHandle) -> None:
         return None
 
+    async def inspect_health(self, sandbox: SandboxHandle) -> dict[str, Any]:
+        """Inspect independently of the guest RPC, when supported by the provider."""
+        return {"guest": "unknown", "error": "independent health probe unsupported"}
+
+    async def collect_diagnostics(
+        self, sandbox: SandboxHandle, destination: Path,
+    ) -> dict[str, Any]:
+        """Persist diagnostics before release, without changing sandbox state."""
+        return {"error": "diagnostic collection unsupported"}
+
 
 # ============================================================================
 # Wire impl (private — sync; SandboxHandle's async methods to_thread these)

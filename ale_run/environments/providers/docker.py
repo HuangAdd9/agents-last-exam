@@ -15,16 +15,22 @@ scheme as GCE VMs for log greppability.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
+import math
+import os
 import random
 import re
+import tempfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from ...base_interface import SandboxSpec, Provider, ReleaseMode, SandboxHandle
+from ...base_interface import Provider, ReleaseMode, SandboxHandle, SandboxSpec
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +41,8 @@ _CUA_READY_POLL_INTERVAL = 3
 
 _DEFAULT_CONTAINER_REF = "agentslastexam/ale-kasm:latest"  # fallback if an Image has no docker_image
 _CONTAINER_PREFIX = "ale"                                  # container name prefix (not configurable)
+_CPUSET_LOCK_PATH = Path(tempfile.gettempdir()) / f"ale-docker-cpuset-{os.getuid()}.lock"
+_CPUSET_POLL_INTERVAL = 1.0
 
 
 _GCS_KEY_CONTAINER_PATH = "/etc/agenthle/gcs-reader.json"
@@ -56,6 +64,8 @@ class DockerProviderConfig:
                 machine type (task_card ``vm.machineType``, e.g. "c4-standard-4")
                 so the container matches what gcloud would allocate. A non-zero
                 value overrides the derived value (a host-protection cap).
+                Also reserves ceil(cpus) logical CPUs using --cpuset-cpus;
+                acquisition waits until that many CPUs are available.
     memory      Memory limit per container (e.g. "8g"). "" (default) = derive from
                 the task's GCE machine type, same as ``cpus``. A non-empty value
                 overrides (a host-protection cap).
@@ -152,6 +162,92 @@ async def _run_docker(*args: str) -> tuple[int, str, str]:
         stdout_b.decode(errors="replace").strip(),
         stderr_b.decode(errors="replace").strip(),
     )
+
+
+@asynccontextmanager
+async def _cpu_allocation_lock():
+    # Same-user runners share a lock; Docker is the reservation ledger, including
+    # containers kept alive after a runner exits. Never unlink the lock file.
+    with _CPUSET_LOCK_PATH.open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+async def _occupied_cpus() -> set[int] | None:
+    rc, stdout, stderr = await _run_docker("ps", "--quiet")
+    if rc != 0:
+        raise RuntimeError(f"Failed to list containers for CPU allocation: {stderr}")
+    container_ids = stdout.split()
+    if not container_ids:
+        return set()
+    rc, stdout, stderr = await _run_docker(
+        "inspect", "--format",
+        '{{if .State.Running}}{{json .HostConfig.CpusetCpus}}{{end}}',
+        *container_ids,
+    )
+    if rc != 0:
+        if "No such object" in stderr or "No such container" in stderr:
+            return None  # A concurrent removal invalidated the snapshot; rescan.
+        raise RuntimeError(f"Failed to inspect containers for CPU allocation: {stderr}")
+    occupied = set()
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        cpu_set = json.loads(line)
+        for part in cpu_set.split(",") if cpu_set else []:
+            bounds = part.split("-")
+            first, last = int(bounds[0]), int(bounds[-1])
+            occupied.update(range(first, last + 1))
+    return occupied
+
+
+async def _start_container(name: str, run_args: list[str], cpus: float) -> tuple[str, str]:
+    """Reserve disjoint logical CPUs on the local Docker host and start a container."""
+    if not math.isfinite(cpus) or cpus <= 0:
+        raise ValueError(f"Docker CPU allocation requires a positive finite quota, got {cpus}")
+    allowed = set(os.sched_getaffinity(0))
+    count = math.ceil(cpus)
+    if count > len(allowed):
+        raise ValueError(f"Container {name} needs {count} CPUs; only {len(allowed)} are allowed")
+    waiting = False
+    while True:
+        async with _cpu_allocation_lock():
+            occupied = await _occupied_cpus()
+            if occupied is not None:
+                free = sorted(allowed - occupied)
+                if len(free) >= count:
+                    cpu_set = ",".join(str(cpu) for cpu in free[:count])
+                    args = [run_args[0], "--cpuset-cpus", cpu_set, *run_args[1:]]
+                    logger.info("Container %s assigned cpuset=%s quota=%s", name, cpu_set, cpus)
+                    start = asyncio.create_task(_run_docker(*args))
+                    try:
+                        rc, stdout, stderr = await asyncio.shield(start)
+                        if rc != 0:
+                            raise RuntimeError(f"docker run failed for {name}: {stderr}")
+                        return stdout, cpu_set
+                    except BaseException:
+                        # A cancelled CLI request can still create a container.
+                        # Finish it before cleanup and before releasing the lock.
+                        try:
+                            await asyncio.gather(start, return_exceptions=True)
+                            rc, _, stderr = await _run_docker("rm", "-f", name)
+                            if rc != 0:
+                                logger.error("Failed to remove container %s: %s", name, stderr)
+                        except Exception:
+                            logger.exception("Failed to clean up container %s during start", name)
+                        raise
+        if not waiting:
+            logger.info("Container %s waiting for %s free logical CPUs", name, count)
+            waiting = True
+        await asyncio.sleep(_CPUSET_POLL_INTERVAL)
 
 
 async def _get_host_port(container_name: str, internal_port: int) -> int:
@@ -307,7 +403,7 @@ class DockerProvider(Provider):
         # so a Docker sandbox gets the same shape gcloud would give the task. A
         # non-zero cpus / non-empty memory in the provider config overrides the
         # derived value (a host-protection cap under single-host concurrency).
-        from .gcloud import _parse_gce_machine_type, _DEFAULT_CPU_MACHINE
+        from .gcloud import _DEFAULT_CPU_MACHINE, _parse_gce_machine_type
         shape = _parse_gce_machine_type(spec.machine_type or _DEFAULT_CPU_MACHINE)
         cpus = (
             self._cfg.cpus
@@ -332,11 +428,7 @@ class DockerProvider(Provider):
         run_args.append("--wait")
 
         logger.info("Creating Docker container %s from %s", name, container_ref)
-        rc, stdout, stderr = await _run_docker(*run_args)
-        if rc != 0:
-            raise RuntimeError(
-                f"docker run failed for {name}: {stderr}"
-            )
+        stdout, cpu_set = await _start_container(name, run_args, cpus)
         logger.info("Container %s started (id=%s)", name, stdout[:12])
 
         try:
@@ -378,6 +470,7 @@ class DockerProvider(Provider):
                     "snapshot": spec.snapshot,
                     "gcs_user_project": gcs_user_project,
                     "resource_limits": resource_limits,
+                    "cpuset_cpus": cpu_set,
                 },
             )
         except BaseException:
@@ -459,6 +552,7 @@ class DockerProvider(Provider):
 
     def open_session(self, sandbox: SandboxHandle) -> Any:
         from cua_bench.computers.remote import RemoteDesktopSession
+
         from .gcloud import _init_computer_skip_wait
 
         session = RemoteDesktopSession(

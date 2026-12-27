@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_S = 2.0
 _TERM_GRACE_S = 2.0
+_RESULT_EXIT_GRACE_S = 30.0
 
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
@@ -294,6 +295,9 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         env = self._build_env(cfg, otel_endpoint=otel_endpoint)
 
         t0 = time.monotonic()
+        result_event = None
+        result_seen_at = None
+        reclaimed_after_result = False
         try:
             # Open output files; subprocess inherits the descriptors and the
             # parent's references can close after spawn (the child keeps them).
@@ -321,8 +325,36 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
             # budget fires we are cancelled mid-await; reap the child before
             # propagating so it cannot outlive the run.
             try:
-                while proc.poll() is None:
-                    await asyncio.sleep(_POLL_INTERVAL_S)
+                with transcript_file.open("rb") as transcript:
+                    while proc.poll() is None:
+                        while result_event is None:
+                            offset = transcript.tell()
+                            line = transcript.readline()
+                            if not line or not line.endswith(b"\n"):
+                                transcript.seek(offset)
+                                break
+                            try:
+                                event = json.loads(line)
+                            except (ValueError, UnicodeDecodeError):
+                                continue
+                            if isinstance(event, dict) and event.get("type") == "result":
+                                result_event = event
+                                result_seen_at = time.monotonic()
+                        if (result_seen_at is not None
+                                and time.monotonic() - result_seen_at >= _RESULT_EXIT_GRACE_S):
+                            logger.warning("claude_code: final result received; reclaiming stalled CLI")
+                            reclaimed_after_result = True
+                            try:
+                                proc.terminate()
+                            except ProcessLookupError:
+                                pass
+                            try:
+                                await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                await asyncio.to_thread(proc.wait, timeout=_TERM_GRACE_S)
+                            break
+                        await asyncio.sleep(_POLL_INTERVAL_S)
             except asyncio.CancelledError:
                 try:
                     proc.terminate()
@@ -347,6 +379,11 @@ class ClaudeCodeDeployer(BaseAgentDeployer):
         duration_s = time.monotonic() - t0
         exit_code = proc.returncode
         status = "completed" if exit_code == 0 else "failed"
+        if reclaimed_after_result:
+            status = (
+                "completed" if result_event.get("subtype") == "success"
+                and result_event.get("is_error") is False else "failed"
+            )
         error: str | None = None
         if status == "failed":
             error = self._diagnose_failure(

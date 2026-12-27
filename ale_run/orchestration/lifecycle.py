@@ -657,6 +657,17 @@ async def run_one_unit(
 
     finally:
         # Phase 4 — cleanup. Both branches are best-effort; never raise here.
+        if env is not None and provider is not None:
+            try:
+                if env.sandbox.metadata.get("provider") == "qemu":
+                    report = await asyncio.wait_for(
+                        provider.collect_diagnostics(env.sandbox, writer.run_dir / "diagnostics"),
+                        timeout=25,
+                    )
+                    writer.emit_event("diagnostics_collected", report=report)
+            except Exception as diagnostic_exc:
+                writer.emit_event("diagnostics_failed", error=str(diagnostic_exc))
+                logger.exception("VM diagnostics unavailable")
         if task_driver is not None:
             try:
                 await task_driver.close()
