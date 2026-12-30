@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import shlex
@@ -12,6 +13,67 @@ from pathlib import Path
 from typing import Any
 
 _LIMIT = 128 * 1024
+
+_WINDOWS_DESKTOP_PROBE = r"""
+$ErrorActionPreference = 'Stop'
+$now = [DateTime]::UtcNow
+$start = $now.AddHours(-1)
+$events = @()
+$eventStatus = 'ok'
+$eventError = $null
+try {
+    $events = @(Get-WinEvent -FilterHashtable @{
+        LogName = 'Security'; Id = 4778,4779,4800,4801,4802,4803; StartTime = $start
+    } -MaxEvents 64 | ForEach-Object {
+        $event = $_
+        $xml = [xml]($event.ToXml())
+        $fields = @{}
+        foreach ($field in $xml.Event.EventData.Data) {
+            $fields[$field.Name] = $field.InnerText
+        }
+        $logon = $fields['TargetLogonId']
+        if (-not $logon) { $logon = $fields['LogonID'] }
+        [ordered]@{
+            id = $event.Id
+            time_utc = $event.TimeCreated.ToUniversalTime().ToString('o')
+            record_id = $event.RecordId
+            session_id = $fields['SessionId']
+            session_name = $fields['SessionName']
+            logon_id = $logon
+        }
+    })
+} catch {
+    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+        $eventStatus = 'unavailable'
+        $eventError = $_.Exception.Message
+    }
+}
+$ErrorActionPreference = 'Continue'
+$sessions = @(query.exe session 2>&1 | ForEach-Object { $_.ToString() })
+$sessionExit = $LASTEXITCODE
+$audit = @(auditpol.exe /get '/subcategory:{0CCE921C-69AE-11D9-BED3-505054503030}' /r 2>&1 |
+    ForEach-Object { $_.ToString() })
+$auditExit = $LASTEXITCODE
+$machine = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$user = 'HKCU:\Control Panel\Desktop'
+$policy = 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop'
+$screenSaverKeys = 'ScreenSaveActive', 'ScreenSaveTimeOut', 'ScreenSaverIsSecure'
+[ordered]@{
+    time_utc = $now.ToString('o')
+    probe_session_id = (Get-Process -Id $PID).SessionId
+    sessions = @{ exit_code = $sessionExit; lines = $sessions }
+    audit_policy = @{ exit_code = $auditExit; lines = $audit }
+    policy = @{
+        machine_inactivity_s = (Get-ItemProperty $machine -ErrorAction SilentlyContinue).InactivityTimeoutSecs
+        probe_user = (Get-ItemProperty $user -ErrorAction SilentlyContinue | Select-Object $screenSaverKeys)
+        probe_user_policy = (Get-ItemProperty $policy -ErrorAction SilentlyContinue | Select-Object $screenSaverKeys)
+    }
+    security_log = @{
+        status = $eventStatus; error = $eventError; start_utc = $start.ToString('o')
+        max_events = 64; events = $events
+    }
+} | ConvertTo-Json -Depth 5 -Compress
+"""
 
 
 async def docker_query(*args: str, timeout: float = 5) -> dict[str, Any]:
@@ -216,7 +278,17 @@ async def prepare_control(sandbox, token: str) -> tuple[Path, str] | None:
 async def collect_diagnostics(sandbox, destination: Path) -> dict[str, Any]:
     """Persist bounded independent evidence before VM deletion, including missing probes."""
     destination.mkdir(parents=True, exist_ok=True)
-    report = await inspect_health(sandbox)
+    if getattr(sandbox, "os", None) == "windows":
+        report, desktop = await asyncio.gather(
+            inspect_health(sandbox), _inspect_windows_desktop(sandbox),
+        )
+        desktop_path = destination / "windows-desktop.json"
+        temp = desktop_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(desktop, indent=2) + "\n")
+        temp.replace(desktop_path)
+        report["windows_desktop"] = {"file": desktop_path.name, "status": desktop["status"]}
+    else:
+        report = await inspect_health(sandbox)
     name = sandbox.metadata.get("container_name") or sandbox.id
     for key, args in (
         # 只记录网络地址，不读取可能包含密钥的容器环境变量。
@@ -242,6 +314,30 @@ async def collect_diagnostics(sandbox, destination: Path) -> dict[str, Any]:
     temporary.write_text(json.dumps(report, indent=2) + "\n")
     temporary.replace(target)
     return {"path": str(target), "guest": report["guest"]}
+
+
+async def _inspect_windows_desktop(sandbox) -> dict[str, Any]:
+    """Read recent Windows desktop events through the guest command endpoint."""
+    observed_at = time.time()
+    encoded = base64.b64encode(_WINDOWS_DESKTOP_PROBE.encode("utf-16-le")).decode("ascii")
+    command = f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+    try:
+        async with asyncio.timeout(8):
+            result = await sandbox.run_command(command, timeout=6)
+        if result.returncode != 0:
+            raise RuntimeError(f"guest command exited {result.returncode}: {result.stderr[:1000]}")
+        if len(result.stdout) > _LIMIT:
+            raise ValueError("Windows desktop probe output exceeded limit")
+        details = json.loads(result.stdout.lstrip("\ufeff"))
+        if not isinstance(details, dict) or not isinstance(details.get("security_log"), dict):
+            raise TypeError("invalid Windows desktop diagnostic record")
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        return {
+            "status": "unavailable",
+            "observed_at": observed_at,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {**details, "status": "collected", "observed_at": observed_at}
 
 
 def main() -> None:
