@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -396,6 +397,56 @@ async def test_diagnostics_persist_when_qmp_and_logs_fail(tmp_path, monkeypatch)
     assert persisted["qmp"]["error"] == "timeout"
     assert "TimeoutError" in persisted["runner_log"]["error"]
     assert "not initialized" in persisted["control"]["error"]
+    assert not (tmp_path / "windows-desktop.json").exists()
+
+
+@pytest.mark.parametrize("probe", ["ok", "security-denied", "timeout", "invalid"])
+async def test_windows_desktop_diagnostics(tmp_path, monkeypatch, probe):
+    monkeypatch.setattr(
+        control, "inspect_health", AsyncMock(return_value={"guest": "unknown", "qmp": {}})
+    )
+    monkeypatch.setattr(
+        control, "docker_query", AsyncMock(return_value={"returncode": 0, "stdout": "", "stderr": ""})
+    )
+
+    async def run_command(command, *, timeout):
+        assert timeout == 6
+        assert len(command) < 8191
+        assert command.startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+        script = base64.b64decode(command.split()[-1]).decode("utf-16-le")
+        assert "4778,4779,4800,4801,4802,4803" in script
+        assert "query.exe session" in script
+        assert "auditpol.exe /get" in script
+        if probe == "timeout":
+            raise TimeoutError("guest command timed out")
+        security_log = (
+            {"status": "unavailable", "error": "access denied", "events": []}
+            if probe == "security-denied"
+            else {"status": "ok", "events": [{"id": 4800, "session_id": "1"}]}
+        )
+        stdout = "bad JSON" if probe == "invalid" else json.dumps(
+            {"probe_session_id": 1, "security_log": security_log}
+        )
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    sandbox = SimpleNamespace(id="vm", os="windows", metadata={}, run_command=run_command)
+    result = await control.collect_diagnostics(sandbox, tmp_path)
+    report = json.loads(Path(result["path"]).read_text())
+    desktop = json.loads((tmp_path / "windows-desktop.json").read_text())
+    assert report["windows_desktop"] == {"file": "windows-desktop.json", "status": desktop["status"]}
+    assert report["runner_log"]["returncode"] == 0
+    if probe in ("timeout", "invalid"):
+        assert desktop["status"] == "unavailable"
+        expected_error = "TimeoutError" if probe == "timeout" else "JSONDecodeError"
+        assert expected_error in desktop["error"]
+    else:
+        assert desktop["status"] == "collected"
+        assert desktop["probe_session_id"] == 1
+        if probe == "security-denied":
+            assert desktop["security_log"]["status"] == "unavailable"
+            assert desktop["security_log"]["error"] == "access denied"
+        else:
+            assert desktop["security_log"]["events"] == [{"id": 4800, "session_id": "1"}]
 
 
 async def test_real_supervisor_accepts_shared_stop_and_confirms_descendants(tmp_path):
